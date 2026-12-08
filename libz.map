@@ -100,6 +100,8 @@
     zlibVersion;
     zcache_test_sync;
     zcache_test_stats;
+    zcache_test_evict;
+    zcache_test_cold_stats;
   local:
     *;
 };

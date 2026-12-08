@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # KernelSU / Magisk installer hook
-ui_print "- zlib-ng Oryon + zcache v1.7"
+ui_print "- zlib-ng Oryon + zcache v1.8"
 MODDIR="$MODPATH"
 . "$MODPATH/common.sh"
 

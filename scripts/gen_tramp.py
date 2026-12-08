@@ -92,7 +92,7 @@ with open(os.path.join(outdir, "libz.map"), "w", newline="\n") as f:
     f.write("{\n  global:\n")
     for name in sorted(set(funcs) | DATA):
         f.write(f"    {name};\n")
-    f.write("    zcache_test_sync;\n    zcache_test_stats;\n")
+    f.write("    zcache_test_sync;\n    zcache_test_stats;\n    zcache_test_evict;\n    zcache_test_cold_stats;\n")
     f.write("  local:\n    *;\n};\n")
 
 print(f"funcs={len(funcs)} wrapped={len(WRAPPED)} tramp={len(tramp)} data={len(objs)}")
