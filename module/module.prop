@@ -1,6 +1,6 @@
 id=zlib_ng_zcache
-name=zlib-ng Oryon + zcache (merged single-lib, sync)
-version=v2.0-merged
-versionCode=20000
+name=zlib-ng Oryon + zcache (merged single-lib, 256MiB RAM LRU)
+version=v2.1-ramlru
+versionCode=20100
 author=Antigravity
-description=[未启动] zlib-ng Oryon + zcache 单库融合版（无后台线程）
+description=[未启动] zlib-ng Oryon + zcache 单库纯内存 LRU 版（256MiB 上限，无后台线程/无临时文件）

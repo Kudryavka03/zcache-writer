@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # KernelSU / Magisk installer hook
-ui_print "- zlib-ng Oryon + zcache v2.0-merged (single-lib, sync)"
+ui_print "- zlib-ng Oryon + zcache v2.1-ramlru (single-lib, 256MiB RAM LRU)"
 MODDIR="$MODPATH"
 . "$MODPATH/common.sh"
 
@@ -27,6 +27,6 @@ if [ -f /vendor/lib64/libz.so ]; then
   fi
 fi
 
-set_desc "$MODPATH" "[待重启生效] zlib-ng Oryon + zcache 单库融合版（无后台线程）"
+set_desc "$MODPATH" "[待重启生效] zlib-ng Oryon + zcache 单库纯内存 LRU 版（256MiB 上限，无后台线程/无临时文件）"
 ui_print "- config: $MODPATH/zcache.conf (edit + reboot)"
 ui_print "- note: disable zlib_ng_oryon, this module replaces it"

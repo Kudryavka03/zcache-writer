@@ -36,9 +36,9 @@ else
 fi
 
 if [ "$SYS_OK" = 1 ]; then
-  set_desc "$MODDIR" "[运行中] zlib-ng Oryon + zcache 单库融合版 | vendor: $VND_LABEL"
+  set_desc "$MODDIR" "[运行中] zlib-ng Oryon + zcache 单库纯内存 LRU 版 | vendor: $VND_LABEL"
 elif [ "$SAFE" = 1 ]; then
-  set_desc "$MODDIR" "[安全模式·未挂载] zlib-ng Oryon + zcache 单库融合版"
+  set_desc "$MODDIR" "[安全模式·未挂载] zlib-ng Oryon + zcache 单库纯内存 LRU 版"
 else
-  set_desc "$MODDIR" "[挂载失败] zlib-ng Oryon + zcache 单库融合版"
+  set_desc "$MODDIR" "[挂载失败] zlib-ng Oryon + zcache 单库纯内存 LRU 版"
 fi

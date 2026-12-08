@@ -6,7 +6,7 @@ import zipfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser(description="Package KernelSU merged zlib-ng + zcache module zip")
-ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_merged_oryon_ksu_v2.0.zip"))
+ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_merged_oryon_ksu_v2.1.zip"))
 ap.add_argument("--zcache", default=os.path.join(root, "out", "libz_zcache.so"))
 ap.add_argument("--zcheck", default=os.path.join(root, "out", "zcheck"))
 ap.add_argument("--vendor", default=os.path.join(root, "out", "libz_vendor.so"))

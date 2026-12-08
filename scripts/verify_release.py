@@ -115,7 +115,10 @@ def verify_zip(path):
             assert req in exports_z, f"libz_zcache.so missing export {req}"
         leaked = [s for s in exports_z if s.startswith(("zng_real_", "zcache_test_"))]
         assert not leaked, f"libz_zcache.so leaked internal/test exports: {leaked}"
-        bad_imp = imports_z & {"pthread_create", "android_dlopen_ext", "dlopen", "dlsym"}
+        bad_imp = imports_z & {
+            "pthread_create", "android_dlopen_ext", "dlopen", "dlsym",
+            "pwritev", "fallocate", "mincore", "mmap", "posix_fadvise",
+        }
         assert not bad_imp, f"libz_zcache.so has forbidden imports: {bad_imp}"
 
         conf = z.read("zcache.conf")

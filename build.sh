@@ -69,7 +69,7 @@ INC_FLAGS=("-I$ZNG_ZCACHE_OUT/include" "-I$ROOT/third_party" "-I$ROOT")
   "$ROOT/zcache_test.c" "$ROOT/third_party/xxhash.c" -Wl,-z,max-page-size=16384 -ldl -o "$OUT/zcache_test"
 
 # 5. package + verify
-OUT_ZIP="${OUT_ZIP:-$OUT/zlib_ng_zcache_merged_${ZLIB_MODE}_ksu_v2.0.zip}"
+OUT_ZIP="${OUT_ZIP:-$OUT/zlib_ng_zcache_merged_${ZLIB_MODE}_ksu_v2.1.zip}"
 python3 "$ROOT/scripts/package.py" "$OUT_ZIP" --zcache "$OUT/libz_zcache.so" --zcheck "$OUT/zcheck" --vendor "$OUT/libz_vendor.so"
 python3 "$ROOT/scripts/verify_release.py" "$OUT_ZIP"
 ls -lh "$OUT_ZIP" "$OUT/libz_zcache.so" "$OUT/libz_vendor.so" "$OUT/zcheck"

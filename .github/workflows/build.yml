@@ -90,7 +90,7 @@ jobs:
 
           build_one() {
             local mode="$1"
-            local zip="release/zlib_ng_zcache_merged_${mode}_ksu_v2.0.zip"
+            local zip="release/zlib_ng_zcache_merged_${mode}_ksu_v2.1.zip"
             OUT_DIR="out/build_${mode}" OUT_ZIP="$zip" ZLIB_MODE="$mode" \
               ZNG_ARCH_FLAGS="$CUSTOM_FLAGS" ANDROID_API="$API" ./build.sh
             python3 scripts/verify_release.py "$zip"

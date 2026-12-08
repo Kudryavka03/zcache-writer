@@ -84,7 +84,7 @@ $argsTest = @("-O2", "-march=armv8-a", "-fPIE", "-pie", "-DXXH_NAMESPACE=ZT_") +
 if ($LASTEXITCODE) { throw "test build failed" }
 
 # 5. package + verify
-if (-not $OutZip) { $OutZip = "$out\zlib_ng_zcache_merged_${Profile}_ksu_v2.0.zip" }
+if (-not $OutZip) { $OutZip = "$out\zlib_ng_zcache_merged_${Profile}_ksu_v2.1.zip" }
 python "$root\scripts\package.py" $OutZip --zcache "$out\libz_zcache.so" --zcheck "$out\zcheck" --vendor "$out\libz_vendor.so"
 if ($LASTEXITCODE) { throw "package failed" }
 python "$root\scripts\verify_release.py" $OutZip
