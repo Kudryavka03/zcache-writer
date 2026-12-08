@@ -87,8 +87,12 @@ jobs:
           build_one() {
             local mode="$1"
             local zip="release/zlib_ng_zcache_ksu_${mode}_v1.3.zip"
+            local mode_api="$API"
+            if [ "$mode" = "generic" ] && [ -z "${{ github.event.inputs.android_api }}" ]; then
+              mode_api="28"
+            fi
             OUT_DIR="out/build_${mode}" OUT_ZIP="$zip" ZLIB_MODE="$mode" \
-              ZNG_ARCH_FLAGS="$CUSTOM_FLAGS" ANDROID_API="$API" ./build.sh
+              ZNG_ARCH_FLAGS="$CUSTOM_FLAGS" ANDROID_API="$mode_api" ./build.sh
             python3 scripts/verify_release.py "$zip"
             if [ -f "out/build_${mode}/zlib-ng-${mode}/libz.so" ]; then
               cp -f "out/build_${mode}/zlib-ng-${mode}/libz.so" "release/libz_${mode}.so"

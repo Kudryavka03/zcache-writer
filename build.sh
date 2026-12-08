@@ -89,5 +89,5 @@ python3 "$ROOT/scripts/embed.py" "$OUT/libz.so" "$OUT/libzcore.so" "$OUT/libz.so
 
 # 6. package zip
 OUT_ZIP="${OUT_ZIP:-$OUT/zlib_ng_zcache_ksu_${ZLIB_MODE}_v1.3.zip}"
-python3 "$ROOT/scripts/package.py" "$OUT_ZIP" --plain "$OUT/libz_plain.so" --vendor "$OUT/libz_vendor.so"
+python3 "$ROOT/scripts/package.py" "$OUT_ZIP" --shim "$OUT/libz.so" --zcheck "$OUT/zcheck" --plain "$OUT/libz_plain.so" --vendor "$OUT/libz_vendor.so"
 ls -lh "$OUT_ZIP" "$OUT/libz.so" "$OUT/zcheck"

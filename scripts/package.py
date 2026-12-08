@@ -7,6 +7,8 @@ import zipfile
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser(description="Package KernelSU zcache module zip")
 ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.3.zip"))
+ap.add_argument("--shim", default=os.path.join(root, "out", "libz.so"))
+ap.add_argument("--zcheck", default=os.path.join(root, "out", "zcheck"))
 ap.add_argument("--plain", default=os.path.join(root, "prebuilt", "libz_plain.so"))
 ap.add_argument("--vendor", default=os.path.join(root, "prebuilt", "libz_vendor.so"))
 args = ap.parse_args()
@@ -25,8 +27,8 @@ text = [
     "zcache.conf",
 ]
 binf = {
-    "zcheck": os.path.join(root, "out", "zcheck"),
-    "libz_shim.so": os.path.join(root, "out", "libz.so"),
+    "zcheck": args.zcheck,
+    "libz_shim.so": args.shim,
     "libz_plain.so": args.plain,
     "libz_vendor.so": args.vendor,
 }
