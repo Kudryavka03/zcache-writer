@@ -37,11 +37,20 @@ find_ndk() {
 NDK="$(find_ndk)" || { echo "Android NDK not found; set ANDROID_NDK_HOME" >&2; exit 1; }
 
 if [ -z "${ANDROID_API:-}" ]; then
-  if [ "$PROFILE" = "generic" ]; then
-    ANDROID_API=28
-  else
-    ANDROID_API=35
-  fi
+  case "$PROFILE" in
+    generic)
+      ANDROID_API=28
+      ;;
+    mtk-armv9)
+      ANDROID_API=31
+      ;;
+    mtk-9300)
+      ANDROID_API=34
+      ;;
+    *)
+      ANDROID_API=35
+      ;;
+  esac
 fi
 
 HOST_TAG=""
@@ -86,16 +95,49 @@ case "$PROFILE" in
       "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
     )
     ;;
+  oryon-sve)
+    CMAKE_ARGS+=(
+      -DWITH_NATIVE_INSTRUCTIONS=ON
+      "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3 -mtune=oryon-1"
+      -DZNG_LTO=ON
+      "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+    )
+    ;;
+  mtk-9400)
+    CMAKE_ARGS+=(
+      -DWITH_NATIVE_INSTRUCTIONS=ON
+      "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x925"
+      -DZNG_LTO=ON
+      "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+    )
+    ;;
+  mtk-9300)
+    CMAKE_ARGS+=(
+      -DWITH_NATIVE_INSTRUCTIONS=ON
+      "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x4"
+      -DZNG_LTO=ON
+      "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+    )
+    ;;
+  mtk-armv9)
+    CMAKE_ARGS+=(
+      -DWITH_NATIVE_INSTRUCTIONS=ON
+      "-DNATIVE_ARCH_OVERRIDE=-march=armv9-a+aes+sha2+nosve+nosve2 -mtune=cortex-x3"
+      -DZNG_LTO=ON
+      "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+    )
+    ;;
   custom)
     [ -n "$ARCH_FLAGS" ] || { echo "ZNG_PROFILE=custom requires ZNG_ARCH_FLAGS" >&2; exit 1; }
     CMAKE_ARGS+=(
       -DWITH_NATIVE_INSTRUCTIONS=ON
       "-DNATIVE_ARCH_OVERRIDE=$ARCH_FLAGS"
       -DZNG_LTO=ON
+      "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
     )
     ;;
   *)
-    echo "Unknown ZNG_PROFILE: $PROFILE (expected generic|oryon|custom)" >&2
+    echo "Unknown ZNG_PROFILE: $PROFILE (expected generic|oryon|oryon-sve|mtk-9400|mtk-9300|mtk-armv9|custom)" >&2
     exit 1
     ;;
 esac

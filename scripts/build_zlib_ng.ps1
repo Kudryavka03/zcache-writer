@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("generic", "oryon", "custom")]
+    [ValidateSet("generic", "oryon", "oryon-sve", "mtk-9400", "mtk-9300", "mtk-armv9", "custom")]
     [string]$Profile = "generic",
     [string]$ArchFlags = "",
     [int]$AndroidApi = 0,
@@ -52,7 +52,12 @@ $tools = Find-CmakeTools
 $ndkBin = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
 
 if ($AndroidApi -le 0) {
-    $AndroidApi = if ($Profile -eq "generic") { 28 } else { 35 }
+    $AndroidApi = switch ($Profile) {
+        "generic"   { 28 }
+        "mtk-armv9" { 31 }
+        "mtk-9300"  { 34 }
+        default     { 35 }
+    }
 }
 
 $cmakeArgs = @(
@@ -88,12 +93,45 @@ switch ($Profile) {
             "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
         )
     }
+    "oryon-sve" {
+        $cmakeArgs += @(
+            "-DWITH_NATIVE_INSTRUCTIONS=ON",
+            "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3 -mtune=oryon-1",
+            "-DZNG_LTO=ON",
+            "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+        )
+    }
+    "mtk-9400" {
+        $cmakeArgs += @(
+            "-DWITH_NATIVE_INSTRUCTIONS=ON",
+            "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x925",
+            "-DZNG_LTO=ON",
+            "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+        )
+    }
+    "mtk-9300" {
+        $cmakeArgs += @(
+            "-DWITH_NATIVE_INSTRUCTIONS=ON",
+            "-DNATIVE_ARCH_OVERRIDE=-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x4",
+            "-DZNG_LTO=ON",
+            "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+        )
+    }
+    "mtk-armv9" {
+        $cmakeArgs += @(
+            "-DWITH_NATIVE_INSTRUCTIONS=ON",
+            "-DNATIVE_ARCH_OVERRIDE=-march=armv9-a+aes+sha2+nosve+nosve2 -mtune=cortex-x3",
+            "-DZNG_LTO=ON",
+            "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
+        )
+    }
     "custom" {
         if (-not $ArchFlags) { throw "-Profile custom requires -ArchFlags" }
         $cmakeArgs += @(
             "-DWITH_NATIVE_INSTRUCTIONS=ON",
             "-DNATIVE_ARCH_OVERRIDE=$ArchFlags",
-            "-DZNG_LTO=ON"
+            "-DZNG_LTO=ON",
+            "-DZNG_EXTRA_CFLAGS=-falign-functions=32;-falign-loops=16"
         )
     }
 }

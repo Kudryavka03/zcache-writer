@@ -14,15 +14,19 @@
 
 ---
 
-## 三种编译档位说明
+## 编译档位说明
 
-| 档位 (`ZNG_PROFILE`) | 适用设备 | Android API | CPU 指令集与特性 |
-| :--- | :--- | :---: | :--- |
-| **`generic`**（推荐通用） | 所有 ARM64 Android 设备 | `28` | 关闭 `-mcpu` 锁死，开启 `WITH_RUNTIME_CPU_DETECTION=ON`（运行时自动探测 NEON/CRC32/PMULL/EOR3/DotProd），`ZNG_LTO=OFF` |
-| **`oryon`** | 骁龙 8 Elite（Oryon，如小米平板 8 Pro） | `35` | `-mcpu=oryon-1` + `Full-LTO` + `-falign-functions=32 -falign-loops=16`（**需 NDK r28+/r29**，NDK r27 不识别 `oryon-1`） |
-| **`custom`** | 其它特定 SoC（如 Cortex-X4 / X3 等） | `35` | 自定义 `ZNG_ARCH_FLAGS`（例如 `-mcpu=cortex-x4` 或 `-march=armv8.2-a+dotprod+crypto`）+ `Full-LTO` |
+| 档位 (`ZNG_PROFILE`) | 适用设备 | 默认 API | 指令集与微架构调度 (`NATIVE_ARCH_OVERRIDE` / 特性) | LTO & 对齐 |
+| :--- | :--- | :---: | :--- | :--- |
+| **`generic`**（推荐通用） | 所有 ARM64 Android 设备 | `28` | 关闭 `-mcpu` 锁死，开启 `WITH_RUNTIME_CPU_DETECTION=ON`（运行时自动探测 NEON/CRC32/PMULL+EOR3/DotProd） | `ZNG_LTO=OFF` |
+| **`oryon`** | 骁龙 8 Elite（SM8750 / 8e） | `35` | `-mcpu=oryon-1`（无 SVE，需 NDK r28+/r29） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
+| **`oryon-sve`** | 骁龙 8 Elite Gen 5（SM8850 / 8e5）等 ARMv9.2+SVE Oryon | `35` | `-march=armv9.2-a+aes+sha2+sha3 -mtune=oryon-1`（启用 ARMv9.2 + SVE/SVE2） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
+| **`mtk-9400`** | 联发科天玑 9400 / 9400+ / 9500 | `35` | `-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x925`（全大核共同 ISA，禁用 SVE 防异构踩坑） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
+| **`mtk-9300`** | 联发科天玑 9300 / 9300+（及骁龙 8 Gen 3 等） | `34` | `-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x4`（禁用 SVE） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
+| **`mtk-armv9`** | 联发科天玑 9000 / 9200 / 8300 / 8400 等 ARMv9.0 | `31` | `-march=armv9-a+aes+sha2+nosve+nosve2 -mtune=cortex-x3`（兼容无 SHA3/EOR3 机型） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
+| **`custom`** | 其它特定 SoC | `35` | 自定义 `ZNG_ARCH_FLAGS`（`WITH_NATIVE_INSTRUCTIONS=ON`） | `Full-LTO` + `-falign-functions=32 -falign-loops=16` |
 
-> **提示**：用 `oryon` 或 `custom` 档位编出来的 `libz.so` 如果刷到不支持对应指令集的机器上，模块安装脚本会通过 `zcheck` 自动拦截并回退到系统原版 `libz.so`，不会卡开机。
+> **提示**：用 `oryon` / `oryon-sve` / `mtk-*` / `custom` 档位编出来的 `libz.so` 如果刷到不支持对应指令集的机器上，模块安装脚本会通过 `zcheck` 自动拦截并回退到系统原版 `libz.so`，不会卡开机。
 
 ---
 
@@ -35,15 +39,21 @@
 ```bash
 # 仅编译 zlib-ng（输出 libz.so 与头文件到 out/zlib-ng/）
 ZNG_PROFILE=generic ./scripts/build_zlib_ng.sh
-# 或针对 Oryon（需要 NDK r29 / Clang 19+）
+# 或针对骁龙 8 Elite / 8 Elite Gen 5（需要 NDK r29 / Clang 19+）
 ZNG_PROFILE=oryon ./scripts/build_zlib_ng.sh
+ZNG_PROFILE=oryon-sve ./scripts/build_zlib_ng.sh
+# 或针对联发科天玑系列
+ZNG_PROFILE=mtk-9400 ./scripts/build_zlib_ng.sh
 
 # 一键编译 zlib-ng + zshim + zcheck 并打包成可刷入的 KernelSU zip：
 ZLIB_MODE=generic ./build.sh
-# 或：
 ZLIB_MODE=oryon ./build.sh
+ZLIB_MODE=oryon-sve ./build.sh
+ZLIB_MODE=mtk-9400 ./build.sh
+ZLIB_MODE=mtk-9300 ./build.sh
+ZLIB_MODE=mtk-armv9 ./build.sh
 # 或自定义目标架构：
-ZLIB_MODE=custom ZNG_ARCH_FLAGS="-mcpu=cortex-x4" ANDROID_API=35 ./build.sh
+ZLIB_MODE=custom ZNG_ARCH_FLAGS="-mcpu=cortex-x4" ANDROID_API=34 ./build.sh
 ```
 
 ### Windows PowerShell

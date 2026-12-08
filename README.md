@@ -156,28 +156,79 @@ threads=UnityMain
 
 ---
 
+## Release 刷机包选型指南
+
+在 [Releases](../../releases) 中会同时发布 **7 个版本** 的模块包，请按你的 SoC 选择对应版本：
+
+| 设备 / 芯片型号 | 推荐下载包 | 说明 |
+| :--- | :--- | :--- |
+| **高通 骁龙 8 Elite（SM8750 / 8e）**<br>*(如小米平板 8 Pro、小米 15 等)* | **首选 `prebuilt`**<br>*(纯源码复现选 `oryon`)* | `prebuilt` 包含在 8 Elite 真机上完成**两阶段 CS-PGO** 采样优化的预编译核心；**切勿刷 `oryon-sve`**（1 代 Oryon 无 ARMv9/SVE，会 `SIGILL` 并被安装器回退） |
+| **高通 骁龙 8 Elite Gen 5（SM8850 / 8e5）** | **`oryon-sve`** | 针对支持 ARMv9.2-A 与 SVE/SVE2 的新一代 Oryon（启用 `armv9.2-a` + SVE + `-mtune=oryon-1`） |
+| **联发科 天玑 9400 / 9400+ / 9500** | **`mtk-9400`** | 基于 ARMv9.2-A 全大核公共指令集（`aes+sha2+sha3`），针对 `cortex-x925` 调度优化并显式禁掉 SVE |
+| **联发科 天玑 9300 / 9300+**<br>*(也适用于骁龙 8 Gen 3)* | **`mtk-9300`** | 基于 ARMv9.2-A（`aes+sha2+sha3`），针对 `cortex-x4` 调度优化并显式禁掉 SVE（兼容 Android 14+ / API 34） |
+| **联发科 天玑 9000 / 9200 / 8300 / 8400** | **`mtk-armv9`** | ARMv9.0-A 保守公共集（`aes+sha2`，兼容部分无 SHA3/EOR3 核心），针对 `cortex-x3` 调度（兼容 Android 12+ / API 31） |
+| **其它 ARM64 设备 / 不确定型号 / Android 9+ 老机型** | **`generic`** | 通用 `armv8-a` + 运行期 CPU 特性探测，几乎全设备兼容 |
+
+> **选包提示**：
+> - **不怕刷错变砖**：安装脚本在刷入时会运行 `zcheck probe` 在子进程实测所有导出符号与解压校验；如果误刷了不兼容指令集的包，会自动捕获 `SIGILL` 并安全回退使用系统原生 `/system/lib64/libz.so`（同时保持 zcache 缓存开启），`vendor` 也会保持原生不受影响。
+> - **关于热缓存命中后各包的差异**：对白名单游戏进入稳态周回后，`97%～99.7%` 的解压都会直接走 `zcache` 内存/磁盘回放；不同编译档位主要影响**首轮冷启动录制、`< 1 KiB` 极小流、非白名单 App 及 `/vendor` 侧**的解压效率。
+
+---
+
 ## 本地构建与 GitHub Actions
 
-### GitHub Actions 自动构建
+### GitHub Actions 自动构建与各档位编译参数
+
 仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
-- 每次推送到 `main` 分支会自动构建并校验 **`generic`**（通用 ARM64）、**`oryon`**（骁龙 8 Elite `-mcpu=oryon-1`）和 **`prebuilt`** 三个版本的模块包并上传 Artifacts；
-- 也支持在 Actions 页面点击 **Run workflow** 手动选择 `zlib_profile=custom` 并传入任意 `custom_arch_flags`（如 `-mcpu=cortex-x4`）为其他机型编译专属核心；推送 `v*` 标签时会自动发布 GitHub Release。
+- 每次推送到 `main` 分支或推送 `v*` 标签会自动使用 **Android NDK r29（Clang 21 + LLD 21）** 构建并校验以下全部 **7 个发布变体**（推标签时自动上传到 GitHub Release）；
+- 也可以在 Actions 页面点击 **Run workflow**，选择 `zlib_profile`（`all` / `prebuilt` / `oryon` / `oryon-sve` / `mtk-9400` / `mtk-9300` / `mtk-armv9` / `generic` / `custom`），并在选用 `custom` 时传入 `custom_arch_flags` 与可选的 `android_api` 覆盖默认值。
+
+#### 1. 公共底层参数（所有源码编译版共用）
+
+定义于 [`zlib-ng/CMakeLists.txt`](zlib-ng/CMakeLists.txt)（`# === ORYON_PGO_PATCH ===` 区块）与 [`scripts/build_zlib_ng.sh`](scripts/build_zlib_ng.sh)：
+- **CMake 特性开关**：`ZLIB_COMPAT=ON`、`WITH_GZFILEOP=ON`、`WITH_OPTIM=ON`、`WITH_ARMV8=ON`、`WITH_NEON=ON`、`WITH_CRC32_CHORBA=ON`
+- **公共编译参数**：`-O3 -g0 -fno-plt -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-semantic-interposition -mno-outline -mbranch-protection=bti -fomit-frame-pointer`
+- **公共链接参数**：`-fuse-ld=lld -Wl,-Bsymbolic-functions -Wl,--icf=safe -Wl,--gc-sections -Wl,-z,now -Wl,-z,max-page-size=16384 -Wl,-soname,libz.so`
+- **垫片与工具（`libz_shim.so` / `zcheck`）**：统一使用 `aarch64-linux-android28-clang -march=armv8-a -Wl,-z,max-page-size=16384` 编译，确保任何设备上自检与挂载层都能正常运行。
+
+#### 2. 各预设档位专属参数差异
+
+| 档位 (`zlib_profile`) | 默认 `ANDROID_API` | 架构与调度参数 (`NATIVE_ARCH_OVERRIDE`) | 运行期探测 | LTO | 函数/循环对齐 & PGO |
+| :--- | :---: | :--- | :---: | :---: | :--- |
+| **`prebuilt`** | `35`（原机产物） | `-mcpu=oryon-1` | `OFF` | `Full-LTO` (`--lto-O3`) | `-falign-functions=32 -falign-loops=16` + **两阶段 CS-PGO** |
+| **`oryon`** | `35` | `-mcpu=oryon-1` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16`（CI 无 PGO） |
+| **`oryon-sve`** | `35` | `-march=armv9.2-a+aes+sha2+sha3 -mtune=oryon-1` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16`（开启 ARMv9.2+SVE/SVE2） |
+| **`mtk-9400`** | `35` | `-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x925` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16`（禁用 SVE 防大小核失配） |
+| **`mtk-9300`** | `34` | `-march=armv9.2-a+aes+sha2+sha3+nosve+nosve2 -mtune=cortex-x4` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16`（禁用 SVE） |
+| **`mtk-armv9`** | `31` | `-march=armv9-a+aes+sha2+nosve+nosve2 -mtune=cortex-x3` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16`（保守无 SHA3/SVE） |
+| **`generic`** | `28` | 不锁死（NDK 默认 `armv8-a`） | **`ON`** | `OFF` | 无额外对齐，支持 NEON/DotProd/CRC32/PMULL+EOR3 运行时探测 |
+| **`custom`** | `35`（可覆盖） | 手动传入 `custom_arch_flags` | `OFF` | `Full-LTO` (`--lto-O3 --lto-CGO3`) | `-falign-functions=32 -falign-loops=16` |
+
+> **`prebuilt` 与 GitHub Actions `oryon` 的区别**：两者的编译与链接参数完全一致，唯一差异在于 `prebuilt` 使用了骁龙 8 Elite 真机两阶段采样得到的 `cspgo.profdata`（`-fprofile-use=...`）来优化 `inflate`/`deflate` 状态机分支布局，而 CI 云端没有真机环境因此不带 PGO；其余架构如希望启用 CS-PGO，可参考 [`zlib-ng/BUILD.md`](zlib-ng/BUILD.md) 在本机真机采样后传入 `ZNG_PROFDATA_PATH`。
+>
+> **为什么 `mtk-*` 统一加了 `+nosve+nosve2`**：天玑全大核集群在调度时可能跨越微架构略有差异的大核（且上游 `zlib-ng` 本身没有 SVE/SVE2 专用解压内核，主要吃 `NEON` + `DotProd` + `CRC32` + `PMULL+EOR3`），显式关闭 SVE 不会损失 `zlib-ng` 性能，同时可避免异构核或内核态 SVE 上下文带来的兼容风险；而高通 8 Elite Gen 5（SM8850）全核原生支持 ARMv9.2+SVE，因此单独提供开启 SVE 的 `oryon-sve` 档位。
 
 ### 本地构建（Linux / Windows）
 
-详见 [zlib-ng/BUILD.md](zlib-ng/BUILD.md)：
+详见 [`zlib-ng/BUILD.md`](zlib-ng/BUILD.md)：
 
 ```bash
-# Linux：从源码编译 generic 版 zlib-ng 并打包完整模块
+# Linux：从源码编译任意预设档位并打包完整模块
 ZLIB_MODE=generic ./build.sh
+ZLIB_MODE=oryon ./build.sh
+ZLIB_MODE=oryon-sve ./build.sh
+ZLIB_MODE=mtk-9400 ./build.sh
+ZLIB_MODE=mtk-9300 ./build.sh
+ZLIB_MODE=mtk-armv9 ./build.sh
 
 # Linux：使用 prebuilt 预编译核心打包
 ZLIB_MODE=prebuilt ./build.sh
 ```
 
 ```powershell
-# Windows：使用 prebuilt 预编译核心构建与打包
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-python .\scripts\package.py .\out\zlib_ng_zcache_ksu_v1.4.zip
-python .\scripts\verify_release.py .\out\zlib_ng_zcache_ksu_v1.4.zip
+# Windows：从源码编译指定档位（或使用 prebuilt 核心）并打包
+powershell -ExecutionPolicy Bypass -File .\scripts\build_zlib_ng.ps1 -Profile mtk-9400 -OutDir .\out\zlib-ng-mtk-9400
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -CoreLib .\out\zlib-ng-mtk-9400\libz.so -VendorLib .\out\zlib-ng-mtk-9400\libz.so -IncludeDir .\out\zlib-ng-mtk-9400\include
+python .\scripts\package.py .\out\zlib_ng_zcache_ksu_mtk-9400_v1.4.zip --plain .\out\zlib-ng-mtk-9400\libz.so --vendor .\out\zlib-ng-mtk-9400\libz.so
+python .\scripts\verify_release.py .\out\zlib_ng_zcache_ksu_mtk-9400_v1.4.zip
 ```
