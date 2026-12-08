@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # KernelSU / Magisk installer hook
-ui_print "- zlib-ng Oryon + zcache v1.1"
+ui_print "- zlib-ng Oryon + zcache v1.2"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in post-fs-data.sh service.sh action.sh uninstall.sh common.sh; do
   set_perm "$MODPATH/$f" 0 0 0755

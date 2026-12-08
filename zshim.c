@@ -189,15 +189,24 @@ __attribute__((constructor)) static void zs_load_core(void) {
 
 /* ------------------------------------------------------------------------- */
 /* global engine state                                                        */
+#define ZS_MAX_THREADS 16
 static pthread_mutex_t g_eng_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_eng_pid;
 static int g_engaged;
+static pid_t g_init_pid;
+static int g_inited;
+static char g_pkg[256];
 
 static struct {
     int log;
     uint64_t max_bytes;
     uint32_t min_out;
     char dir[512];
+    int nthreads; /* 0 = all threads */
+    char threads[ZS_MAX_THREADS][16];
+    uint8_t thread_prefix[ZS_MAX_THREADS];
+    uint8_t thread_len[ZS_MAX_THREADS];
+    char threads_str[256];
 } g_cfg;
 
 static int g_fd = -1;
@@ -700,6 +709,65 @@ static char *trim(char *s) {
     return s;
 }
 
+static void parse_threads(char *v) {
+    g_cfg.nthreads = 0;
+    g_cfg.threads_str[0] = 0;
+    size_t slen = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(v, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        char *t = trim(tok);
+        if (!*t) continue;
+        if (!strcmp(t, "*")) {
+            g_cfg.nthreads = 0;
+            snprintf(g_cfg.threads_str, sizeof g_cfg.threads_str, "*");
+            return;
+        }
+        if (g_cfg.nthreads >= ZS_MAX_THREADS) break;
+        size_t len = strlen(t);
+        uint8_t pref = 0;
+        if (len > 0 && t[len - 1] == '*') {
+            pref = 1;
+            t[--len] = 0;
+            if (len == 0) {
+                g_cfg.nthreads = 0;
+                snprintf(g_cfg.threads_str, sizeof g_cfg.threads_str, "*");
+                return;
+            }
+        }
+        if (len > 15) len = 15;
+        int idx = g_cfg.nthreads++;
+        memcpy(g_cfg.threads[idx], t, len);
+        g_cfg.threads[idx][len] = 0;
+        g_cfg.thread_prefix[idx] = pref;
+        g_cfg.thread_len[idx] = (uint8_t)len;
+        if (slen < sizeof(g_cfg.threads_str) - 1) {
+            int w = snprintf(g_cfg.threads_str + slen, sizeof(g_cfg.threads_str) - slen,
+                             "%s%s%s", slen ? "," : "", g_cfg.threads[idx], pref ? "*" : "");
+            if (w > 0) {
+                slen += (size_t)w;
+                if (slen >= sizeof(g_cfg.threads_str)) slen = sizeof(g_cfg.threads_str) - 1;
+            }
+        }
+    }
+    if (g_cfg.nthreads == 0) snprintf(g_cfg.threads_str, sizeof g_cfg.threads_str, "*");
+}
+
+static int zs_thread_match(void) {
+    if (g_cfg.nthreads == 0) return 1;
+    char name[16];
+    name[0] = 0;
+    if (prctl(PR_GET_NAME, (unsigned long)name, 0ul, 0ul, 0ul) != 0) return 0;
+    name[15] = 0;
+    for (int i = 0; i < g_cfg.nthreads; i++) {
+        if (g_cfg.thread_prefix[i]) {
+            if (!strncmp(name, g_cfg.threads[i], g_cfg.thread_len[i])) return 1;
+        } else {
+            if (!strcmp(name, g_cfg.threads[i])) return 1;
+        }
+    }
+    return 0;
+}
+
 /* returns -1 undecided (zygote-like), 0 off, 1 on */
 static int zs_decide(char *pkg, size_t pkgcap) {
     char cmd[256];
@@ -737,6 +805,11 @@ static int zs_decide(char *pkg, size_t pkgcap) {
     g_cfg.max_bytes = 768ull << 20;
     g_cfg.min_out = 1024;
     g_cfg.dir[0] = 0;
+    g_cfg.nthreads = 1;
+    memcpy(g_cfg.threads[0], "UnityMain", 10);
+    g_cfg.thread_prefix[0] = 0;
+    g_cfg.thread_len[0] = 9;
+    snprintf(g_cfg.threads_str, sizeof g_cfg.threads_str, "UnityMain");
     char *save = NULL;
     for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char *l = trim(line);
@@ -749,6 +822,7 @@ static int zs_decide(char *pkg, size_t pkgcap) {
             else if (!strcmp(k, "min_out")) g_cfg.min_out = (uint32_t)strtoul(v, NULL, 10);
             else if (!strcmp(k, "log")) g_cfg.log = atoi(v);
             else if (!strcmp(k, "dir") && root) snprintf(g_cfg.dir, sizeof g_cfg.dir, "%s", v);
+            else if (!strcmp(k, "threads")) parse_threads(v);
             continue;
         }
         if (!strcmp(l, cmd) || !strcmp(l, base)) match = 1;
@@ -779,7 +853,9 @@ static void atfork_child(void) {
     pthread_mutex_unlock(&g_q_lock);
     /* a forked child shares the parent's temp file: never write to it from there */
     atomic_store(&g_rec_disabled, 1);
-    g_eng_pid = getpid();
+    pid_t pid = getpid();
+    g_eng_pid = pid;
+    if (g_inited) g_init_pid = pid;
 }
 
 static int mkdirs(const char *path) {
@@ -832,13 +908,13 @@ static void write_log(void) {
     snprintf(dst, sizeof dst, "%s/zcache.log", g_cfg.dir);
     unsigned long long rb = S.real_bytes, rn = S.real_ns, hb = S.hit_bytes, hn = S.hit_ns;
     int n = snprintf(buf, sizeof buf,
-        "pid=%d max_mb=%llu\n"
+        "pid=%d max_mb=%llu threads=%s\n"
         "records=%llu superseded=%llu live_mb=%.1f stored_out_mb=%.1f\n"
         "rec_streams=%llu rec_submit=%llu rec_drop=%llu rec_disabled=%d\n"
         "hit_streams=%llu miss_streams=%llu hit_mb=%.1f hit_ms=%.1f hit_GBps=%.2f\n"
         "real_mb=%.1f real_ms=%.1f real_GBps=%.2f\n"
         "fallback_diverge=%llu fallback_extend=%llu fallback_other=%llu\n",
-        (int)getpid(), (unsigned long long)(g_cfg.max_bytes >> 20),
+        (int)getpid(), (unsigned long long)(g_cfg.max_bytes >> 20), g_cfg.threads_str,
         (unsigned long long)S.records, (unsigned long long)S.superseded,
         (double)atomic_load(&g_live_bytes) / 1048576.0, S.rec_out_bytes / 1048576.0,
         (unsigned long long)S.rec_streams, (unsigned long long)S.rec_submit, (unsigned long long)S.rec_drop,
@@ -1000,18 +1076,29 @@ static int zs_engine_init(const char *pkg) {
 
 static int zs_engaged(void) {
     pid_t pid = getpid();
-    if (LIKELY(__atomic_load_n(&g_eng_pid, __ATOMIC_ACQUIRE) == pid)) return g_engaged;
-    pthread_mutex_lock(&g_eng_lock);
-    if (g_eng_pid != pid) {
-        char pkg[256];
-        int dec = zs_decide(pkg, sizeof pkg);
-        if (dec >= 0) {
-            if (dec == 1 && zs_engine_init(pkg) != 0) dec = 0;
-            g_engaged = dec;
-            __atomic_store_n(&g_eng_pid, pid, __ATOMIC_RELEASE);
+    if (UNLIKELY(__atomic_load_n(&g_eng_pid, __ATOMIC_ACQUIRE) != pid)) {
+        pthread_mutex_lock(&g_eng_lock);
+        if (g_eng_pid != pid) {
+            int dec = zs_decide(g_pkg, sizeof g_pkg);
+            if (dec >= 0) {
+                g_engaged = dec;
+                __atomic_store_n(&g_eng_pid, pid, __ATOMIC_RELEASE);
+            }
         }
+        int decided = (g_eng_pid == pid) ? g_engaged : 0;
+        pthread_mutex_unlock(&g_eng_lock);
+        if (!decided) return 0;
+    } else if (!g_engaged) {
+        return 0;
     }
-    int r = (g_eng_pid == pid) ? g_engaged : 0;
+    if (!zs_thread_match()) return 0;
+    if (LIKELY(__atomic_load_n(&g_init_pid, __ATOMIC_ACQUIRE) == pid)) return g_inited;
+    pthread_mutex_lock(&g_eng_lock);
+    if (g_init_pid != pid) {
+        g_inited = (zs_engine_init(g_pkg) == 0) ? 1 : 0;
+        __atomic_store_n(&g_init_pid, pid, __ATOMIC_RELEASE);
+    }
+    int r = g_inited;
     pthread_mutex_unlock(&g_eng_lock);
     return r;
 }

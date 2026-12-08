@@ -5,7 +5,7 @@ import sys
 import zipfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.1.zip")
+out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.2.zip")
 os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 
 text = [

@@ -6,8 +6,9 @@
 
 ## 工作原理
 
-1. **进程级白名单拦截（`zs_decide`）**
+1. **进程级白名单与线程过滤（`zs_decide` / `zs_thread_match`）**
    - 配置通过模块化装脚本 `common.sh` 附着在 `libz.so` 尾部（`ZSHIMCONF` trailer）；仅对白名单进程生效，其它所有进程及 zygote/usap 均直接透传至内嵌的原生 `zlib-ng` 核心（`libzcor`）。
+   - 支持按线程名（`prctl(PR_GET_NAME)`）过滤，默认仅对 `UnityMain` 生效（`threads=UnityMain`），支持逗号分隔与末尾 `*` 前缀通配（如 `UnityMain,Loading.*`），留空或 `*` 表示对全线程生效；引擎初始化延迟到首个命中线程调用 `inflateInit2_` 时才触发（`zc_<pid>.bin` 与 `zcache-writer` 按需创建）。
 2. **开头 ≤ 4 KiB 压缩数据查表（`step_pending`）**
    - `libz.so` 只可见原始压缩流而不可见文件路径，因此以内容寻址：首次 `inflate()` 取前 `min(avail_in, 4096)` 字节压缩数据计算 `XXH64`（混入长度）作为查找键，在 4096 桶哈希表 `g_idx` 中检索记录。
 3. **后台异步写盘与索引发布（`writer_main` / `zcache-writer`）**
@@ -17,7 +18,7 @@
    - 命中候选记录（`M_REPLAY`）时，每吐出对应偏移的解压数据前，会先通过 `consume_verify()` 现场校验调用方传入的每一个 4 KiB 压缩输入块；仅放行已校验通过区间内的输出，并通过 `pread()`（小读走 per-thread extent 缓存）直接拷贝返回。
    - 若后续块哈希失配（例如前缀相同但正文不同的流）或调用方读取超出此前记录长度，自动调用 `rebuild()` 重放已核对过的压缩前缀以还原 `zlib-ng` 内部字典/窗口状态，再无缝切回真解压继续执行并重新记录。
 
-## 缓存文件与日志位置（v1.1）
+## 缓存文件与日志位置（v1.1+）
 
 - 缓存目录默认为白名单应用根目录：`/data/user/<userId>/<pkg>/`
 - **临时缓存文件**：`/data/user/<userId>/<pkg>/zc_<pid>.bin`，`open()` 创建后立即 `unlink()`，仅由进程文件描述符持有，进程退出/被杀后内核自动回收，不留磁盘残留；初始化时会使用 `is_zcache_file()` 严格匹配并清理遗留的 `zc_<数字>.bin` 与 `zcache.log*`，不触碰应用自身目录或数据。
@@ -37,6 +38,8 @@ max_mb=768
 min_out=1024
 # 是否每 5 秒输出统计日志到 <app>/zcache.log（1 开启 / 0 关闭）
 log=1
+# 仅缓存匹配线程名上的流（逗号分隔，支持末尾 * 前缀通配；留空或 * 表示全线程生效）
+threads=UnityMain
 ```
 
 模块内置启动失败计数保护（`.bootcount`）：若连续两次启动未等到 `sys.boot_completed=1`，第三次启动会自动切回纯原版 `zlib-ng v2.5`（`safe_mode`）。
@@ -63,6 +66,6 @@ log=1
 # 1. 编译 libz.so（内嵌核心）与 zcache_test 到 out/
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# 2. 打包 KernelSU 模块 zip（默认输出到 out\zlib_ng_zcache_ksu_v1.1.zip）
+# 2. 打包 KernelSU 模块 zip（默认输出到 out\zlib_ng_zcache_ksu_v1.2.zip）
 python .\scripts\package.py
 ```
