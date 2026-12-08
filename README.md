@@ -18,6 +18,18 @@
    - 命中候选记录（`M_REPLAY`）时，每吐出对应偏移的解压数据前，会先通过 `consume_verify()` 现场校验调用方传入的每一个 4 KiB 压缩输入块；仅放行已校验通过区间内的输出，并通过 `pread()`（小读走 per-thread extent 缓存）直接拷贝返回。
    - 若后续块哈希失配（例如前缀相同但正文不同的流）或调用方读取超出此前记录长度，自动调用 `rebuild()` 重放已核对过的压缩前缀以还原 `zlib-ng` 内部字典/窗口状态，再无缝切回真解压继续执行并重新记录。
 
+## 安装兼容性自检与原版系统库自动回退（v1.3）
+
+模块内置独立检测工具 **`zcheck`**（静态规则不链接 `libz.so`，使用 API 28 + 通用 ARMv8-A 编译）：
+
+1. **安装时自动真机探测（`customize.sh`）**
+   - 先通过 `zcheck copy-stock`（若当前已挂载旧版模块，则在私有 mount namespace 中安全剥离挂载层）提取系统底层真实的 `/system/lib64/libz.so` 作为符号参考。
+   - 调用 `zcheck probe` 对 `libz_plain.so` 和 `libz_shim.so` 执行：`dlopen` 检查、对比系统原版 98 个公共导出符号是否缺失、与纯 C 参考实现核对 `crc32`/`adler32`、以及多压缩级别/流式分块的 `deflate` + `inflate` 往返校验。若设备不支持 `oryon-1` 等指令集会在此步骤安全失败（`SIGILL`）并被捕获。
+   - 若任一项不兼容，自动调用 `zcheck embed` 将系统原版 `libz.so` 内嵌回垫片中并二次 `probe`，通过后写入 `core.state`（`CORE_MODE=stock`），保证 **zcache 缓存功能仍照常可用，仅底层解压核心回退为系统原版 `libz.so`**；`/vendor/lib64/libz.so` 不兼容时同样跳过挂载保留原版。
+2. **OTA 更新与开机双保险（`post-fs-data.sh`）**
+   - 处于 `stock` 模式时，每次开机都会比对 `/system/lib64/libz.so` 的 MD5；系统升级变更后自动重新提取内嵌并自检。
+   - 连续两次未能完成开机的 `bootcount` 保护：在 `prebuilt` 模式下回退纯 `libz_plain.so`，在 `stock` 模式下直接跳过挂载保持系统原样。
+
 ## 缓存文件与日志位置（v1.1+）
 
 - 缓存目录默认为白名单应用根目录：`/data/user/<userId>/<pkg>/`
@@ -42,30 +54,45 @@ log=1
 threads=UnityMain
 ```
 
-模块内置启动失败计数保护（`.bootcount`）：若连续两次启动未等到 `sys.boot_completed=1`，第三次启动会自动切回纯原版 `zlib-ng v2.5`（`safe_mode`）。
-
 ## 目录结构
 
 ```text
-├── build.ps1              # Windows + Android NDK 编译脚本（生成垫片、嵌入核心与测试程序）
-├── zshim.c                # libz.so 垫片与 zcache 引擎实现
-├── zcache_test.c          # 正确性与回放性能测试程序
+├── .github/workflows/build.yml  # GitHub Actions 自动编译 generic / oryon / prebuilt / custom
+├── build.ps1 / build.sh         # Windows 与 Linux 全量构建脚本
+├── zshim.c                      # libz.so 垫片与 zcache 引擎实现
+├── zcheck.c                     # 安装期自检、原生库提取与核心重内嵌工具
+├── zcache_test.c                # 正确性与回放性能测试程序
 ├── tramp.S / tramp_names.h / libz.map  # 非拦截符号 ARM64 跳板与导出表
-├── include/               # zlib-ng v2.5 头文件
-├── third_party/           # xxHash 实现与许可
-├── prebuilt/              # 预编译 zlib-ng v2.5 核心（system / vendor）
-├── scripts/               # 跳板生成、SONAME 修补、核心内嵌与模块打包脚本
-└── module/                # KernelSU 模块脚本与默认配置
+├── zlib-ng/                     # 补丁版 zlib-ng 源码与编译文档 (zlib-ng/BUILD.md)
+├── include/                     # 预编译版对应的 zlib-ng v2.5 头文件
+├── third_party/                 # xxHash 实现与许可
+├── prebuilt/                    # 预编译 Oryon CS-PGO zlib-ng v2.5 核心
+├── scripts/                     # zlib-ng 编译、跳板生成、核心内嵌、校验与打包脚本
+└── module/                      # KernelSU 模块脚本与默认配置
 ```
 
-## 本地构建与打包
+## 本地构建与 GitHub Actions
 
-需要 Windows PowerShell 与 Android NDK（API 35 `clang`，可通过 `ANDROID_NDK_HOME` 或默认 SDK 目录自动发现）以及 Python 3：
+### GitHub Actions 自动构建
+仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
+- 每次推送到 `main` 分支会自动构建并校验 **`generic`**（通用 ARM64）、**`oryon`**（骁龙 8 Elite `-mcpu=oryon-1`）和 **`prebuilt`** 三个版本的模块包并上传 Artifacts；
+- 也支持在 Actions 页面点击 **Run workflow** 手动选择 `zlib_profile=custom` 并传入任意 `custom_arch_flags`（如 `-mcpu=cortex-x4`）为其他机型编译专属核心；推送 `v*` 标签时会自动发布 GitHub Release。
+
+### 本地构建（Linux / Windows）
+
+详见 [zlib-ng/BUILD.md](zlib-ng/BUILD.md)：
+
+```bash
+# Linux：从源码编译 generic 版 zlib-ng 并打包完整模块
+ZLIB_MODE=generic ./build.sh
+
+# Linux：使用 prebuilt 预编译核心打包
+ZLIB_MODE=prebuilt ./build.sh
+```
 
 ```powershell
-# 1. 编译 libz.so（内嵌核心）与 zcache_test 到 out/
+# Windows：使用 prebuilt 预编译核心构建与打包
 powershell -ExecutionPolicy Bypass -File .\build.ps1
-
-# 2. 打包 KernelSU 模块 zip（默认输出到 out\zlib_ng_zcache_ksu_v1.2.zip）
-python .\scripts\package.py
+python .\scripts\package.py .\out\zlib_ng_zcache_ksu_v1.3.zip
+python .\scripts\verify_release.py .\out\zlib_ng_zcache_ksu_v1.3.zip
 ```

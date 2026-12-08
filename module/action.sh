@@ -3,6 +3,11 @@ MODDIR=${0%/*}
 echo "=== zlib_ng_zcache status ==="
 cat "$MODDIR/boot.log" 2>/dev/null
 echo
+if [ -f "$MODDIR/core.state" ]; then
+  echo "--- core state"
+  cat "$MODDIR/core.state"
+  echo
+fi
 echo "--- mounts"
 grep 'libz' /proc/1/mountinfo | awk '{print $4, "->", $5}'
 echo

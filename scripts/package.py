@@ -1,11 +1,17 @@
 # Package the KernelSU module zip.
+import argparse
 import hashlib
 import os
-import sys
 import zipfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.2.zip")
+ap = argparse.ArgumentParser(description="Package KernelSU zcache module zip")
+ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.3.zip"))
+ap.add_argument("--plain", default=os.path.join(root, "prebuilt", "libz_plain.so"))
+ap.add_argument("--vendor", default=os.path.join(root, "prebuilt", "libz_vendor.so"))
+args = ap.parse_args()
+
+out = args.out_zip
 os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 
 text = [
@@ -19,9 +25,10 @@ text = [
     "zcache.conf",
 ]
 binf = {
+    "zcheck": os.path.join(root, "out", "zcheck"),
     "libz_shim.so": os.path.join(root, "out", "libz.so"),
-    "libz_plain.so": os.path.join(root, "prebuilt", "libz_plain.so"),
-    "libz_vendor.so": os.path.join(root, "prebuilt", "libz_vendor.so"),
+    "libz_plain.so": args.plain,
+    "libz_vendor.so": args.vendor,
 }
 
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:

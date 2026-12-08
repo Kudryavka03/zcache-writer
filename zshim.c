@@ -166,25 +166,30 @@ __attribute__((constructor)) static void zs_load_core(void) {
         R.field = (__typeof__(R.field))dlsym(h, name);      \
         if (!R.field) zs_die("zshim: missing " name "\n");  \
     } while (0)
+#define LOAD_OPT(field, name)                               \
+    do {                                                    \
+        R.field = (__typeof__(R.field))dlsym(h, name);      \
+    } while (0)
     LOAD(inflate, "inflate");
     LOAD(init2, "inflateInit2_");
     LOAD(init, "inflateInit_");
     LOAD(end, "inflateEnd");
     LOAD(reset, "inflateReset");
-    LOAD(resetkeep, "inflateResetKeep");
+    LOAD_OPT(resetkeep, "inflateResetKeep");
     LOAD(sync, "inflateSync");
     LOAD(syncpoint, "inflateSyncPoint");
     LOAD(reset2, "inflateReset2");
-    LOAD(undermine, "inflateUndermine");
-    LOAD(validate, "inflateValidate");
+    LOAD_OPT(undermine, "inflateUndermine");
+    LOAD_OPT(validate, "inflateValidate");
     LOAD(copy, "inflateCopy");
     LOAD(setdict, "inflateSetDictionary");
     LOAD(getdict, "inflateGetDictionary");
     LOAD(prime, "inflatePrime");
     LOAD(mark, "inflateMark");
     LOAD(header, "inflateGetHeader");
-    LOAD(codes, "inflateCodesUsed");
+    LOAD_OPT(codes, "inflateCodesUsed");
 #undef LOAD
+#undef LOAD_OPT
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1612,6 +1617,7 @@ EXPORT int inflateReset(z_streamp s) {
 }
 
 EXPORT int inflateResetKeep(z_streamp s) {
+    if (!R.resetkeep) return Z_STREAM_ERROR;
     int ret = R.resetkeep(s);
     if (s) reset_ctx(s, ret == Z_OK);
     return ret;
@@ -1665,16 +1671,19 @@ EXPORT int inflateGetHeader(z_streamp s, gz_headerp h) {
 }
 
 EXPORT int inflateUndermine(z_streamp s, int subvert) {
+    if (!R.undermine) return Z_STREAM_ERROR;
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
     return R.undermine(s, subvert);
 }
 
 EXPORT int inflateValidate(z_streamp s, int check) {
+    if (!R.validate) return Z_STREAM_ERROR;
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
     return R.validate(s, check);
 }
 
 EXPORT unsigned long inflateCodesUsed(z_streamp s) {
+    if (!R.codes) return 0;
     if (s && ctx_detach(s)) return (unsigned long)-1;
     return R.codes(s);
 }
