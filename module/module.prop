@@ -1,0 +1,6 @@
+id=zlib_ng_zcache
+name=zlib-ng Oryon + zcache (per-process inflate cache, whitelist)
+version=v1.1
+versionCode=10100
+author=Antigravity
+description=Replaces zlib_ng_oryon. System libz = zcache shim over the same zlib-ng v2.5 CS-PGO core: whitelisted processes (zcache.conf) cache inflated APK entries in an anonymous temp file and replay them instead of inflating again. Vendor libz = plain zlib-ng v2.5. Failsafe: 2 failed boots -> plain zlib-ng.
