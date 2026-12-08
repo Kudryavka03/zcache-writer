@@ -6,11 +6,13 @@
 // which is how APK/ZIP entries are read) are cached in a bounded RAM LRU pool
 // (default 256 MiB):
 //   * the first time a compressed stream is decoded, its decompressed output and compressed
-//     input backup are stored in a contiguous heap allocation alongside 4 KiB XXH3 block
-//     hashes and checkpoints;
-//   * when the same stream is decoded again, verified hits serve directly via memcpy from RAM
-//     and promote the entry to the front of the LRU list; when capacity is reached, least
-//     recently used entries are evicted synchronously.
+//     input backup are recorded into 64 KiB slabs (drawn from 1 MiB superblocks); full/large
+//     (>= 32 KiB) slabs transfer ownership directly to the cache record with zero copy, while
+//     small (< 32 KiB) remainders pack into a single small tail allocation alongside 4 KiB XXH3
+//     block hashes and checkpoints;
+//   * when the same stream is decoded again, verified hits serve directly from the slabs/tail
+//     in RAM and promote the entry to the front of the LRU list; when capacity is reached,
+//     least recently used entries are evicted synchronously and their slabs return to the pool.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -38,7 +40,12 @@
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 #define ZS_BLK 4096u                  /* verification block of compressed input */
-#define ZS_EXT (64u * 1024u)          /* staging chunk size */
+#define ZS_EXT_SHIFT 16u
+#define ZS_EXT (1u << ZS_EXT_SHIFT)   /* 64 KiB slab & staging chunk size */
+#define ZS_SLAB_KEEP_THRESH 32768u    /* keep partial tail slab directly if >= 32 KiB */
+#define ZS_TAIL_PACK_MAX 65408u       /* max combined tail bytes (strictly inside Scudo Primary) */
+#define ZS_SB_SLABS 16u               /* 16 * 64 KiB = 1 MiB per superblock */
+#define ZS_SB_BYTES ((uint64_t)ZS_SB_SLABS * ZS_EXT)
 #define ZS_KEYLEN 4096u               /* bytes of the first input chunk used as lookup key */
 #define ZS_MAX_REC_OUT (64ull << 20)  /* max decompressed bytes recorded per stream */
 #define ZS_MAX_REC_IN (32ull << 20)   /* max compressed bytes recorded per stream */
@@ -115,15 +122,80 @@ static inline uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-#define ADD(f, v) atomic_fetch_add_explicit(&S.f, (unsigned long long)(v), memory_order_relaxed)
+#ifdef ZCACHE_TEST_EXPORTS
+#define STATS_ON() 1
+#else
+#define STATS_ON() UNLIKELY(g_cfg.log)
+#endif
+#define ADD(f, v) do { if (STATS_ON()) atomic_fetch_add_explicit(&S.f, (unsigned long long)(v), memory_order_relaxed); } while (0)
 
 /* ------------------------------------------------------------------------- */
-/* staging chunk pool                                                         */
-#define ZS_POOL_MAX 128                  /* 8 MiB reusable warm chunk pool */
+/* 1 MiB superblock-backed 64 KiB slab pool                                  */
 #define ZS_INFLIGHT_MAX (128ull << 20)   /* max staging memory */
-static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *g_pool[ZS_POOL_MAX];
-static int g_pool_idle;
+static pthread_mutex_t g_slab_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_slab_free;
+static uint64_t g_slab_total_bytes;
+
+static int lru_evict_for_slab(void);
+
+static inline uint8_t *slab_pop_locked(void) {
+    void *p = g_slab_free;
+    if (p) g_slab_free = *(void **)p;
+    return (uint8_t *)p;
+}
+
+static void slab_free_batch(uint8_t *const *slabs, uint32_t n) {
+    if (!slabs || !n) return;
+    pthread_mutex_lock(&g_slab_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        void *p = slabs[i];
+        if (p) {
+            *(void **)p = g_slab_free;
+            g_slab_free = p;
+        }
+    }
+    pthread_mutex_unlock(&g_slab_lock);
+}
+
+static uint8_t *slab_alloc(void) {
+    pthread_mutex_lock(&g_slab_lock);
+    uint8_t *p = slab_pop_locked();
+    if (p) {
+        pthread_mutex_unlock(&g_slab_lock);
+        return p;
+    }
+    uint64_t budget = g_cfg.max_bytes + (8ull << 20);
+    int can_grow = (g_slab_total_bytes + ZS_SB_BYTES <= budget);
+    if (can_grow) g_slab_total_bytes += ZS_SB_BYTES;
+    pthread_mutex_unlock(&g_slab_lock);
+
+    if (can_grow) {
+        uint8_t *sb = (uint8_t *)malloc((size_t)ZS_SB_BYTES);
+        if (!sb) {
+            pthread_mutex_lock(&g_slab_lock);
+            g_slab_total_bytes -= ZS_SB_BYTES;
+            pthread_mutex_unlock(&g_slab_lock);
+            return NULL;
+        }
+        pthread_mutex_lock(&g_slab_lock);
+        for (uint32_t i = ZS_SB_SLABS - 1; i >= 1; i--) {
+            void *s = sb + (size_t)i * ZS_EXT;
+            *(void **)s = g_slab_free;
+            g_slab_free = s;
+        }
+        pthread_mutex_unlock(&g_slab_lock);
+        return sb;
+    }
+
+    for (int tries = 0; tries < 8; tries++) {
+        if (!lru_evict_for_slab()) break;
+        pthread_mutex_lock(&g_slab_lock);
+        p = slab_pop_locked();
+        pthread_mutex_unlock(&g_slab_lock);
+        if (p) return p;
+    }
+    return NULL;
+}
 
 static uint8_t *chunk_get(void) {
     long long cur = atomic_load_explicit(&g_inflight_bytes, memory_order_relaxed);
@@ -133,38 +205,12 @@ static uint8_t *chunk_get(void) {
                                                   memory_order_relaxed, memory_order_relaxed))
             break;
     }
-    uint8_t *p = NULL;
-    pthread_mutex_lock(&g_pool_lock);
-    if (g_pool_idle) p = g_pool[--g_pool_idle];
-    pthread_mutex_unlock(&g_pool_lock);
-    if (!p && !(p = (uint8_t *)malloc(ZS_EXT))) {
+    uint8_t *p = slab_alloc();
+    if (!p) {
         atomic_fetch_sub_explicit(&g_inflight_bytes, (long long)ZS_EXT, memory_order_relaxed);
         return NULL;
     }
     return p;
-}
-
-static void chunk_put(uint8_t *p) {
-    if (!p) return;
-    int pooled = 0;
-    pthread_mutex_lock(&g_pool_lock);
-    if (g_pool_idle < ZS_POOL_MAX) {
-        g_pool[g_pool_idle++] = p;
-        pooled = 1;
-    }
-    pthread_mutex_unlock(&g_pool_lock);
-    if (!pooled) free(p);
-    atomic_fetch_sub_explicit(&g_inflight_bytes, (long long)ZS_EXT, memory_order_relaxed);
-}
-
-static void copy_chunks(uint8_t *dst, uint8_t *const *chunks, uint32_t nchunks, uint64_t total_len) {
-    uint64_t rem = total_len;
-    for (uint32_t i = 0; i < nchunks && rem > 0; i++) {
-        size_t k = rem > ZS_EXT ? ZS_EXT : (size_t)rem;
-        memcpy(dst, chunks[i], k);
-        dst += k;
-        rem -= k;
-    }
 }
 
 /* ---- synchronous record structures ---- */
@@ -180,7 +226,10 @@ typedef struct {
 } zs_buf;
 
 static void buf_abort(zs_buf *q) {
-    for (uint32_t i = 0; i < q->n; i++) chunk_put(q->chunks[i]);
+    if (q->n) {
+        slab_free_batch(q->chunks, q->n);
+        atomic_fetch_sub_explicit(&g_inflight_bytes, (long long)q->n * (long long)ZS_EXT, memory_order_relaxed);
+    }
     free(q->chunks);
     memset(q, 0, sizeof *q);
 }
@@ -221,16 +270,20 @@ typedef struct zs_rec {
     uint64_t id;
     uint64_t key;
     uint32_t klen;
-    uint8_t in_idx;
+    uint8_t in_idx, tail_owned;
     int ended, data_type, exhausted;
     uint64_t in_total, out_total;
     uint64_t mem_bytes;                 /* exact accounted RAM bytes */
-    uint8_t *blob;                      /* single malloc(out_total + in_total) */
+    uint32_t out_nslab, in_nslab;
+    uint32_t out_tlen, in_tlen;
+    uint8_t *tail;                      /* inline inside rec alloc when small, else separate malloc */
     uint32_t nck, nbh;
     zs_ck *ck;
     uint64_t *bh;
     atomic_int refs;
+    uint8_t *slabs[];                   /* [0..out_nslab-1]=out slabs, [out_nslab..+in_nslab-1]=in slabs */
 } zs_rec;
+_Static_assert(sizeof(zs_rec) % 8 == 0, "zs_rec must be 8-byte aligned");
 
 static pthread_mutex_t g_idx_lock = PTHREAD_MUTEX_INITIALIZER;
 static zs_rec **g_idx;
@@ -276,11 +329,37 @@ static void hash_unlink(zs_rec *r) {
 static void rec_release(zs_rec *r) {
     if (r && atomic_fetch_sub(&r->refs, 1) == 1) {
         atomic_fetch_sub_explicit(&g_live_bytes, (long long)r->mem_bytes, memory_order_relaxed);
-        free(r->blob);
-        free(r->ck);
-        free(r->bh);
+        uint32_t nslabs = r->out_nslab + r->in_nslab;
+        if (nslabs) slab_free_batch(r->slabs, nslabs);
+        if (r->tail_owned) free(r->tail);
         free(r);
     }
+}
+
+static int lru_evict_for_slab(void) {
+    zs_rec *victim = NULL;
+    pthread_mutex_lock(&g_idx_lock);
+    zs_rec *fallback_v = NULL;
+    for (zs_rec *r = g_lru_tail; r; r = r->lru_prev) {
+        if (r->out_nslab + r->in_nslab == 0) continue;
+        if (atomic_load_explicit(&r->refs, memory_order_relaxed) == 1) {
+            victim = r;
+            break;
+        }
+        if (!fallback_v) fallback_v = r;
+    }
+    if (!victim) victim = fallback_v;
+    if (victim) {
+        lru_unlink(victim);
+        hash_unlink(victim);
+        g_lru_bytes -= victim->mem_bytes;
+        victim->in_idx = 0;
+        ADD(evicted, 1);
+    }
+    pthread_mutex_unlock(&g_idx_lock);
+    if (!victim) return 0;
+    rec_release(victim);
+    return 1;
 }
 
 static zs_rec *idx_find(uint64_t key, uint32_t klen) {
@@ -384,6 +463,11 @@ typedef struct zs_ctx {
     int ended, data_type, exhausted;
     uint64_t key;
     uint32_t klen;
+    uint64_t key_hash;
+    const uint8_t *key_in_ptr;
+    uint8_t key_hash_valid;
+    uint64_t stage_hash;
+    uint32_t stage_hash_len;
     /* recording */
     zs_buf hin, out;
     zs_ck *ck;
@@ -404,6 +488,36 @@ typedef struct zs_ctx {
 static pthread_mutex_t g_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 static zs_ctx *g_ctx[ZS_NCTX];
 static atomic_int g_nctx;
+static atomic_ullong g_ctx_epoch;
+
+/* per-thread fast caches: 1-slot free ctx, last active stream ctx, and thread match */
+typedef struct {
+    zs_ctx *free_ctx;
+    z_streamp last_strm;
+    zs_ctx *last_ctx;
+    unsigned long long last_epoch;
+    pid_t thr_pid;
+    int thr_match;
+} zs_tls;
+
+static void ctx_destroy(zs_ctx *c);
+
+static void tls_free(void *p) {
+    zs_tls *t = (zs_tls *)p;
+    if (t) {
+        ctx_destroy(t->free_ctx);
+        free(t);
+    }
+}
+
+static zs_tls *tls_get(void) {
+    zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
+    if (LIKELY(t)) return t;
+    t = (zs_tls *)calloc(1, sizeof *t);
+    if (!t) return NULL;
+    pthread_setspecific(g_tls_key, t);
+    return t;
+}
 
 static inline uint32_t cslot(const void *p) {
     uintptr_t x = (uintptr_t)p;
@@ -414,10 +528,21 @@ static inline uint32_t cslot(const void *p) {
 
 static zs_ctx *ctx_get(z_streamp s) {
     if (LIKELY(atomic_load_explicit(&g_nctx, memory_order_acquire) == 0)) return NULL;
+    zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
+    if (LIKELY(t && t->last_strm == s)) {
+        unsigned long long ep = atomic_load_explicit(&g_ctx_epoch, memory_order_acquire);
+        if (LIKELY(t->last_epoch == ep)) return t->last_ctx;
+    }
     pthread_mutex_lock(&g_ctx_lock);
     zs_ctx *c = g_ctx[cslot(s)];
     while (c && c->strm != s) c = c->next;
+    unsigned long long ep = atomic_load_explicit(&g_ctx_epoch, memory_order_relaxed);
     pthread_mutex_unlock(&g_ctx_lock);
+    if (t && c) {
+        t->last_strm = s;
+        t->last_ctx = c;
+        t->last_epoch = ep;
+    }
     return c;
 }
 
@@ -429,9 +554,17 @@ static zs_ctx *ctx_take(z_streamp s) {
     zs_ctx *c = *pp;
     if (c) {
         *pp = c->next;
+        atomic_fetch_add_explicit(&g_ctx_epoch, 1, memory_order_release);
         atomic_fetch_sub(&g_nctx, 1);
     }
     pthread_mutex_unlock(&g_ctx_lock);
+    if (c) {
+        zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
+        if (t && t->last_strm == s) {
+            t->last_strm = NULL;
+            t->last_ctx = NULL;
+        }
+    }
     return c;
 }
 
@@ -441,24 +574,40 @@ static void ctx_put(zs_ctx *c) {
     c->next = g_ctx[i];
     g_ctx[i] = c;
     atomic_fetch_add(&g_nctx, 1);
+    unsigned long long ep = atomic_load_explicit(&g_ctx_epoch, memory_order_relaxed);
     pthread_mutex_unlock(&g_ctx_lock);
+    zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
+    if (t) {
+        t->last_strm = c->strm;
+        t->last_ctx = c;
+        t->last_epoch = ep;
+    }
 }
 
 static void builder_off(zs_ctx *c) {
     c->rec_on = 0;
     buf_abort(&c->hin);
     buf_abort(&c->out);
-    free(c->ck);
-    free(c->bh);
-    c->ck = NULL;
-    c->bh = NULL;
-    c->nck = c->ckcap = c->nbh = c->bhcap = 0;
+    if (c->ckcap > 1024) {
+        free(c->ck);
+        c->ck = NULL;
+        c->ckcap = 0;
+    }
+    if (c->bhcap > 1024) {
+        free(c->bh);
+        c->bh = NULL;
+        c->bhcap = 0;
+    }
+    c->nck = c->nbh = 0;
     c->hs_fill = 0;
+    c->key_hash_valid = 0;
+    c->stage_hash_len = 0;
 }
 
 static void builder_on(zs_ctx *c) {
     c->rec_on = 1;
     c->hs_fill = 0;
+    c->stage_hash_len = 0;
 }
 
 static void ctx_clear(zs_ctx *c) {
@@ -472,8 +621,18 @@ static void ctx_clear(zs_ctx *c) {
     c->ended = c->data_type = c->exhausted = 0;
     c->key = 0;
     c->klen = 0;
+    c->key_hash_valid = 0;
+    c->stage_hash_len = 0;
     c->delivered = c->verified = 0;
     c->slen = 0;
+}
+
+static void ctx_destroy(zs_ctx *c) {
+    if (!c) return;
+    ctx_clear(c);
+    free(c->ck);
+    free(c->bh);
+    free(c);
 }
 
 static int ck_push(zs_ctx *c, uint64_t in, uint64_t out) {
@@ -508,13 +667,23 @@ static int rec_in(zs_ctx *c, const uint8_t *p, size_t n) {
     if (buf_append(&c->hin, p, n, ZS_MAX_REC_IN)) return -1;
     while (n) {
         if (c->hs_fill == 0 && n >= ZS_BLK) {
-            if (bh_push(c, XXH3_64bits(p, ZS_BLK))) return -1;
+            uint64_t h;
+            if (c->key_hash_valid && c->nbh == 0 && c->klen == ZS_BLK && p == c->key_in_ptr) {
+                h = c->key_hash;
+                c->key_hash_valid = 0;
+            } else {
+                h = XXH3_64bits(p, ZS_BLK);
+            }
+            if (bh_push(c, h)) return -1;
             p += ZS_BLK;
             n -= ZS_BLK;
             continue;
         }
+        int reuse_short = (c->key_hash_valid && c->nbh == 0 && c->hs_fill == 0 &&
+                           n == c->klen && n < ZS_BLK && p == c->key_in_ptr);
         uint32_t k = ZS_BLK - c->hs_fill;
         if (k > n) k = (uint32_t)n;
+        c->stage_hash_len = 0;
         memcpy(c->stage + c->hs_fill, p, k);
         c->hs_fill += k;
         p += k;
@@ -522,6 +691,10 @@ static int rec_in(zs_ctx *c, const uint8_t *p, size_t n) {
         if (c->hs_fill == ZS_BLK) {
             if (bh_push(c, XXH3_64bits(c->stage, ZS_BLK))) return -1;
             c->hs_fill = 0;
+        } else if (reuse_short) {
+            c->stage_hash = c->key_hash;
+            c->stage_hash_len = c->hs_fill;
+            c->key_hash_valid = 0;
         }
     }
     return 0;
@@ -596,20 +769,32 @@ static void parse_threads(char *v) {
     if (g_cfg.nthreads == 0) snprintf(g_cfg.threads_str, sizeof g_cfg.threads_str, "*");
 }
 
-static int zs_thread_match(void) {
+static int zs_thread_match_fast(pid_t pid, int engine_ready) {
     if (g_cfg.nthreads == 0) return 1;
+    if (engine_ready) {
+        zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
+        if (LIKELY(t && t->thr_match == 1 && t->thr_pid == pid)) return 1;
+    }
     char name[16];
     name[0] = 0;
     if (prctl(PR_GET_NAME, (unsigned long)name, 0ul, 0ul, 0ul) != 0) return 0;
     name[15] = 0;
+    int matched = 0;
     for (int i = 0; i < g_cfg.nthreads; i++) {
         if (g_cfg.thread_prefix[i]) {
-            if (!strncmp(name, g_cfg.threads[i], g_cfg.thread_len[i])) return 1;
+            if (!strncmp(name, g_cfg.threads[i], g_cfg.thread_len[i])) { matched = 1; break; }
         } else {
-            if (!strcmp(name, g_cfg.threads[i])) return 1;
+            if (!strcmp(name, g_cfg.threads[i])) { matched = 1; break; }
         }
     }
-    return 0;
+    if (matched && engine_ready) {
+        zs_tls *t = tls_get();
+        if (t) {
+            t->thr_pid = pid;
+            t->thr_match = 1;
+        }
+    }
+    return matched;
 }
 
 /* returns -1 undecided (zygote-like), 0 off, 1 on */
@@ -682,15 +867,15 @@ static int zs_decide(char *pkg, size_t pkgcap) {
 static void atfork_prepare(void) {
     pthread_mutex_lock(&g_idx_lock);
     pthread_mutex_lock(&g_ctx_lock);
-    pthread_mutex_lock(&g_pool_lock);
+    pthread_mutex_lock(&g_slab_lock);
 }
 static void atfork_parent(void) {
-    pthread_mutex_unlock(&g_pool_lock);
+    pthread_mutex_unlock(&g_slab_lock);
     pthread_mutex_unlock(&g_ctx_lock);
     pthread_mutex_unlock(&g_idx_lock);
 }
 static void atfork_child(void) {
-    pthread_mutex_unlock(&g_pool_lock);
+    pthread_mutex_unlock(&g_slab_lock);
     pthread_mutex_unlock(&g_ctx_lock);
     pthread_mutex_unlock(&g_idx_lock);
     /* do not grow parent cache state after fork */
@@ -715,28 +900,6 @@ static int mkdirs(const char *path) {
     return (mkdir(tmp, 0700) == 0 || errno == EEXIST) ? 0 : -1;
 }
 
-/* per-thread 1-slot zs_ctx recycle cache */
-typedef struct {
-    zs_ctx *free_ctx;
-} zs_tls;
-
-static void tls_free(void *p) {
-    zs_tls *t = (zs_tls *)p;
-    if (t) {
-        free(t->free_ctx);
-        free(t);
-    }
-}
-
-static zs_tls *tls_get(void) {
-    zs_tls *t = (zs_tls *)pthread_getspecific(g_tls_key);
-    if (LIKELY(t)) return t;
-    t = (zs_tls *)calloc(1, sizeof *t);
-    if (!t) return NULL;
-    pthread_setspecific(g_tls_key, t);
-    return t;
-}
-
 static void write_log(void) {
     if (!g_cfg.dir[0] || mkdirs(g_cfg.dir) != 0) return;
     char tmp[800], dst[800], buf[1536];
@@ -744,13 +907,13 @@ static void write_log(void) {
     snprintf(dst, sizeof dst, "%s/%s", g_cfg.dir, ZS_LOG_NAME);
     unsigned long long rb = S.real_bytes, rn = S.real_ns, hb = S.hit_bytes, hn = S.hit_ns;
     int n = snprintf(buf, sizeof buf,
-        "pid=%d mode=ram-lru max_mb=%llu threads=%s\n"
+        "pid=%d mode=ram-slab max_mb=%llu min_out=%u threads=%s\n"
         "records=%llu superseded=%llu evicted=%llu live_mb=%.1f stored_out_mb=%.1f\n"
         "rec_streams=%llu rec_submit=%llu rec_drop=%llu rec_disabled=%d\n"
         "hit_streams=%llu miss_streams=%llu hit_mb=%.1f hit_ms=%.1f hit_GBps=%.2f\n"
         "real_mb=%.1f real_ms=%.1f real_GBps=%.2f\n"
         "fallback_diverge=%llu fallback_extend=%llu fallback_other=%llu\n",
-        (int)getpid(), (unsigned long long)(g_cfg.max_bytes >> 20), g_cfg.threads_str,
+        (int)getpid(), (unsigned long long)(g_cfg.max_bytes >> 20), g_cfg.min_out, g_cfg.threads_str,
         (unsigned long long)S.records, (unsigned long long)S.superseded,
         (unsigned long long)S.evicted,
         (double)atomic_load(&g_live_bytes) / 1048576.0, S.rec_out_bytes / 1048576.0,
@@ -817,8 +980,9 @@ static int zs_engaged(void) {
     } else if (!g_engaged) {
         return 0;
     }
-    if (!zs_thread_match()) return 0;
-    if (LIKELY(__atomic_load_n(&g_init_pid, __ATOMIC_ACQUIRE) == pid)) return g_inited;
+    int engine_ready = (__atomic_load_n(&g_init_pid, __ATOMIC_ACQUIRE) == pid && g_inited);
+    if (!zs_thread_match_fast(pid, engine_ready)) return 0;
+    if (LIKELY(engine_ready)) return 1;
     pthread_mutex_lock(&g_eng_lock);
     if (g_init_pid != pid) {
         g_inited = (zs_engine_init(g_pkg) == 0) ? 1 : 0;
@@ -826,6 +990,13 @@ static int zs_engaged(void) {
     }
     int r = g_inited;
     pthread_mutex_unlock(&g_eng_lock);
+    if (r && g_cfg.nthreads > 0) {
+        zs_tls *t = tls_get();
+        if (t) {
+            t->thr_pid = pid;
+            t->thr_match = 1;
+        }
+    }
     return r;
 }
 
@@ -868,7 +1039,7 @@ static void ctx_finish(zs_ctx *c) {
         uint64_t tstart = (uint64_t)full * ZS_BLK;
         uint64_t h = 0;
         if (c->nbh == full && c->hs_fill == tl) {
-            h = XXH3_64bits(c->stage, tl);
+            h = (full == 0 && c->stage_hash_len == tl) ? c->stage_hash : XXH3_64bits(c->stage, tl);
         } else if (tstart / ZS_EXT < c->hin.n) {
             h = XXH3_64bits(c->hin.chunks[tstart / ZS_EXT] + (tstart % ZS_EXT), tl);
         } else {
@@ -879,18 +1050,63 @@ static void ctx_finish(zs_ctx *c) {
             else if (bh_push(c, h)) ok = 0;
         }
     }
+    uint32_t out_full = ok ? (uint32_t)(out_total >> ZS_EXT_SHIFT) : 0;
+    uint32_t out_rem  = ok ? (uint32_t)(out_total & (ZS_EXT - 1)) : 0;
+    uint32_t in_full  = ok ? (uint32_t)(in_total >> ZS_EXT_SHIFT) : 0;
+    uint32_t in_rem   = ok ? (uint32_t)(in_total & (ZS_EXT - 1)) : 0;
+    uint32_t out_nslab = out_full, out_tlen = out_rem;
+    if (out_tlen >= ZS_SLAB_KEEP_THRESH) { out_nslab++; out_tlen = 0; }
+    uint32_t in_nslab = in_full, in_tlen = in_rem;
+    if (in_tlen >= ZS_SLAB_KEEP_THRESH) { in_nslab++; in_tlen = 0; }
+    if (out_tlen + in_tlen > ZS_TAIL_PACK_MAX) {
+        if (out_tlen >= in_tlen) { out_nslab++; out_tlen = 0; }
+        else { in_nslab++; in_tlen = 0; }
+    }
+    if (ok && (out_nslab > c->out.n || in_nslab > c->hin.n ||
+               (out_tlen && out_full >= c->out.n) || (in_tlen && in_full >= c->hin.n)))
+        ok = 0;
+    size_t nslabs_tot = (size_t)out_nslab + (size_t)in_nslab;
+    size_t off_ck = sizeof(zs_rec) + nslabs_tot * sizeof(uint8_t *);
+    size_t off_bh = off_ck + (size_t)c->nck * sizeof(zs_ck);
+    size_t meta_sz = off_bh + (size_t)nbh * sizeof(uint64_t);
+    size_t tail_sz = (size_t)out_tlen + (size_t)in_tlen;
+    int inline_tail = (tail_sz > 0 && meta_sz + tail_sz <= ZS_TAIL_PACK_MAX);
+    size_t rec_alloc_sz = inline_tail ? (meta_sz + tail_sz) : meta_sz;
     uint64_t mem_bytes = ok
-        ? (sizeof(zs_rec) + out_total + in_total +
-           (uint64_t)c->nck * sizeof(zs_ck) + (uint64_t)nbh * sizeof(uint64_t))
+        ? ((uint64_t)meta_sz + (uint64_t)nslabs_tot * (uint64_t)ZS_EXT + (uint64_t)tail_sz)
         : 0;
     if (ok && mem_bytes > g_cfg.max_bytes) ok = 0;
-    zs_rec *r = ok ? (zs_rec *)calloc(1, sizeof *r) : NULL;
-    uint8_t *blob = (r && (out_total + in_total) > 0) ? (uint8_t *)malloc((size_t)(out_total + in_total)) : NULL;
-    if (r && (blob || (out_total + in_total) == 0)) {
-        copy_chunks(blob, c->out.chunks, c->out.n, out_total);
-        if (in_total) copy_chunks(blob + out_total, c->hin.chunks, c->hin.n, in_total);
-        buf_abort(&c->out);
-        buf_abort(&c->hin);
+    zs_rec *r = ok ? (zs_rec *)malloc(rec_alloc_sz) : NULL;
+    if (r) memset(r, 0, sizeof(zs_rec));
+    uint8_t *tail = NULL;
+    if (r && tail_sz > 0) {
+        if (inline_tail) {
+            tail = (uint8_t *)r + meta_sz;
+            r->tail_owned = 0;
+        } else {
+            tail = (uint8_t *)malloc(tail_sz);
+            r->tail_owned = 1;
+        }
+    }
+    if (r && (tail || tail_sz == 0)) {
+        if (out_nslab) memcpy(r->slabs, c->out.chunks, (size_t)out_nslab * sizeof(uint8_t *));
+        if (in_nslab) memcpy(r->slabs + out_nslab, c->hin.chunks, (size_t)in_nslab * sizeof(uint8_t *));
+        if (out_tlen) memcpy(tail, c->out.chunks[out_full], out_tlen);
+        if (in_tlen) memcpy(tail + out_tlen, c->hin.chunks[in_full], in_tlen);
+        if (c->out.n > out_nslab) slab_free_batch(c->out.chunks + out_nslab, c->out.n - out_nslab);
+        if (c->hin.n > in_nslab) slab_free_batch(c->hin.chunks + in_nslab, c->hin.n - in_nslab);
+        atomic_fetch_sub_explicit(&g_inflight_bytes,
+                                  (long long)((uint64_t)c->out.n + (uint64_t)c->hin.n) * (long long)ZS_EXT,
+                                  memory_order_relaxed);
+        free(c->out.chunks);
+        free(c->hin.chunks);
+        memset(&c->out, 0, sizeof c->out);
+        memset(&c->hin, 0, sizeof c->hin);
+
+        zs_ck *r_ck = (zs_ck *)((uint8_t *)r + off_ck);
+        uint64_t *r_bh = (uint64_t *)((uint8_t *)r + off_bh);
+        if (c->nck) memcpy(r_ck, c->ck, (size_t)c->nck * sizeof(zs_ck));
+        if (nbh) memcpy(r_bh, c->bh, (size_t)nbh * sizeof(uint64_t));
 
         r->id = atomic_fetch_add(&g_rec_id, 1) + 1;
         r->key = c->key;
@@ -901,23 +1117,26 @@ static void ctx_finish(zs_ctx *c) {
         r->in_total = in_total;
         r->out_total = out_total;
         r->mem_bytes = mem_bytes;
-        r->blob = blob;
+        r->out_nslab = out_nslab;
+        r->in_nslab = in_nslab;
+        r->out_tlen = out_tlen;
+        r->in_tlen = in_tlen;
+        r->tail = tail;
         r->nck = c->nck;
-        r->ck = c->ck;
+        r->ck = r_ck;
         r->nbh = nbh;
-        r->bh = c->bh;
+        r->bh = r_bh;
         atomic_init(&r->refs, 1);
         atomic_fetch_add_explicit(&g_live_bytes, (long long)mem_bytes, memory_order_relaxed);
 
-        c->ck = NULL;
-        c->bh = NULL;
-        c->nck = c->ckcap = c->nbh = c->bhcap = 0;
+        c->nck = 0;
+        c->nbh = 0;
         c->rec_on = 0;
         ADD(rec_submit, 1);
         ADD(rec_out_bytes, out_total);
         idx_publish(r);
     } else {
-        free(blob);
+        if (!inline_tail) free(tail);
         free(r);
         if (c->rec_on) ADD(rec_drop, 1);
     }
@@ -932,14 +1151,17 @@ static int step_record(zs_ctx *c, z_streamp s, int flush) {
     uInt ai = s->avail_in;
     uint8_t *out0 = (uint8_t *)s->next_out;
     uInt ao = s->avail_out;
-    uint64_t t0 = now_ns();
+    uint64_t t0 = UNLIKELY(g_cfg.log) ? now_ns() : 0;
     int ret = zng_real_inflate(s, flush);
     uInt cons = ai - s->avail_in, prod = ao - s->avail_out;
-    ADD(real_ns, now_ns() - t0);
+    if (UNLIKELY(g_cfg.log)) atomic_fetch_add_explicit(&S.real_ns, (unsigned long long)(now_ns() - t0), memory_order_relaxed);
     ADD(real_bytes, prod);
     if (!c->rec_on) return ret;
     c->exhausted = (ret == Z_BUF_ERROR && !cons && !prod && s->avail_in == 0);
-    if ((cons && rec_in(c, in0, cons)) || (prod && buf_append(&c->out, out0, prod, ZS_MAX_REC_OUT))) goto off;
+    uint64_t out_lim = g_cfg.max_bytes < ZS_MAX_REC_OUT ? g_cfg.max_bytes : ZS_MAX_REC_OUT;
+    uint64_t in_lim = g_cfg.max_bytes < ZS_MAX_REC_IN ? g_cfg.max_bytes : ZS_MAX_REC_IN;
+    if ((cons && rec_in(c, in0, cons)) || (prod && buf_append(&c->out, out0, prod, out_lim)) ||
+        c->hin.len > in_lim || c->out.len + c->hin.len > g_cfg.max_bytes) goto off;
     if (ret == Z_STREAM_END) {
         c->ended = 1;
         if (ck_push(c, c->hin.len, c->out.len)) goto off;
@@ -989,7 +1211,14 @@ static int consume_verify(zs_ctx *c, const uint8_t *p, size_t n) {
         if (be > r->in_total) be = r->in_total;
         uint32_t blen = (uint32_t)(be - bs), need = blen - c->slen;
         if (c->slen == 0 && n >= need) {
-            if (XXH3_64bits(p, need) != r->bh[b]) goto bad;
+            uint64_t h;
+            if (c->key_hash_valid && b == 0 && need == c->klen && p == c->key_in_ptr) {
+                h = c->key_hash;
+                c->key_hash_valid = 0;
+            } else {
+                h = XXH3_64bits(p, need);
+            }
+            if (h != r->bh[b]) goto bad;
             c->verified = be;
             p += need;
             n -= need;
@@ -1010,13 +1239,55 @@ static int consume_verify(zs_ctx *c, const uint8_t *p, size_t n) {
 bad:
     c->verified = v0;
     c->slen = s0;
+    c->key_hash_valid = 0;
     return -1;
 }
 
 static int serve(zs_ctx *c, zs_rec *r, uint64_t off, uint8_t *dst, uint64_t len) {
     (void)c;
-    if (UNLIKELY(!r->blob || off + len > r->out_total)) return -1;
-    memcpy(dst, r->blob + off, (size_t)len);
+    if (UNLIKELY(off > r->out_total || len > r->out_total - off)) return -1;
+    uint64_t slab_end = r->out_tlen ? ((uint64_t)r->out_nslab << ZS_EXT_SHIFT) : r->out_total;
+    while (len && off < slab_end) {
+        uint32_t idx = (uint32_t)(off >> ZS_EXT_SHIFT);
+        uint32_t so = (uint32_t)(off & (ZS_EXT - 1));
+        uint64_t avail = slab_end - off;
+        uint64_t k = ZS_EXT - so;
+        if (k > avail) k = avail;
+        if (k > len) k = len;
+        memcpy(dst, r->slabs[idx] + so, (size_t)k);
+        dst += k;
+        off += k;
+        len -= k;
+    }
+    if (len) {
+        if (UNLIKELY(!r->tail)) return -1;
+        uint64_t toff = off - slab_end;
+        memcpy(dst, r->tail + toff, (size_t)len);
+    }
+    return 0;
+}
+
+static int rec_copy_in(const zs_rec *r, uint8_t *dst, uint64_t len) {
+    if (UNLIKELY(len > r->in_total)) return -1;
+    uint8_t *const *in_slabs = r->slabs + r->out_nslab;
+    uint64_t slab_end = r->in_tlen ? ((uint64_t)r->in_nslab << ZS_EXT_SHIFT) : r->in_total;
+    uint64_t off = 0;
+    while (len && off < slab_end) {
+        uint32_t idx = (uint32_t)(off >> ZS_EXT_SHIFT);
+        uint64_t avail = slab_end - off;
+        uint64_t k = ZS_EXT;
+        if (k > avail) k = avail;
+        if (k > len) k = len;
+        memcpy(dst, in_slabs[idx], (size_t)k);
+        dst += k;
+        off += k;
+        len -= k;
+    }
+    if (len) {
+        if (UNLIKELY(!r->tail)) return -1;
+        uint64_t toff = off - slab_end;
+        memcpy(dst, r->tail + r->out_tlen + toff, (size_t)len);
+    }
     return 0;
 }
 
@@ -1026,11 +1297,20 @@ static zs_ctx *ctx_alloc(const char *ver) {
     if (t && t->free_ctx) {
         c = t->free_ctx;
         t->free_ctx = NULL;
+        zs_ck *ck = c->ck;
+        uint32_t ckcap = c->ckcap;
+        uint64_t *bh = c->bh;
+        uint32_t bhcap = c->bhcap;
+        memset(c, 0, offsetof(zs_ctx, stage));
+        c->ck = ck;
+        c->ckcap = ckcap;
+        c->bh = bh;
+        c->bhcap = bhcap;
     } else {
         c = (zs_ctx *)malloc(sizeof *c);
         if (!c) return NULL;
+        memset(c, 0, offsetof(zs_ctx, stage));
     }
-    memset(c, 0, offsetof(zs_ctx, stage));
     if (ver) snprintf(c->ver, sizeof c->ver, "%s", ver);
     return c;
 }
@@ -1043,7 +1323,7 @@ static void ctx_recycle(zs_ctx *c) {
         t->free_ctx = c;
         return;
     }
-    free(c);
+    ctx_destroy(c);
 }
 
 static int ensure_real_init(zs_ctx *c, z_streamp s) {
@@ -1077,10 +1357,10 @@ static int ensure_real_init(zs_ctx *c, z_streamp s) {
 static int rebuild(zs_ctx *c, z_streamp s, int capture) {
     zs_rec *r = c->rec;
     size_t plen = (size_t)(c->verified + c->slen);
-    if (c->verified > r->in_total || (c->verified && !r->blob)) return -1;
+    if (c->verified > r->in_total) return -1;
     uint8_t *P = (uint8_t *)malloc(plen ? plen : 1);
     if (!P) return -1;
-    if (c->verified) memcpy(P, r->blob + r->out_total, (size_t)c->verified);
+    if (c->verified && rec_copy_in(r, P, c->verified)) { free(P); return -1; }
     memcpy(P + c->verified, c->stage, c->slen);
 
     if (ensure_real_init(c, s) != Z_OK) { free(P); return -1; }
@@ -1109,7 +1389,7 @@ static int rebuild(zs_ctx *c, z_streamp s, int capture) {
         uInt cons = (uInt)(plen - pos) - s->avail_in, p = cap - s->avail_out;
         pos += cons;
         prod += p;
-        if (c->rec_on && p && buf_append(&c->out, tmp, p, ZS_MAX_REC_OUT)) builder_off(c);
+        if (c->rec_on && p && buf_append(&c->out, tmp, p, g_cfg.max_bytes < ZS_MAX_REC_OUT ? g_cfg.max_bytes : ZS_MAX_REC_OUT)) builder_off(c);
         if (ret == Z_STREAM_END) {
             if (prod != D) rc = -1;
             break;
@@ -1175,9 +1455,9 @@ static int step_drain(zs_ctx *c, z_streamp s, int flush) {
         uInt ao = s->avail_out;
         s->next_in = c->pend + c->dpos;
         s->avail_in = (uInt)(c->plen - c->dpos);
-        uint64_t t0 = now_ns();
+        uint64_t t0 = UNLIKELY(g_cfg.log) ? now_ns() : 0;
         int ret = zng_real_inflate(s, flush);
-        ADD(real_ns, now_ns() - t0);
+        if (UNLIKELY(g_cfg.log)) atomic_fetch_add_explicit(&S.real_ns, (unsigned long long)(now_ns() - t0), memory_order_relaxed);
         uInt cons = (uInt)(c->plen - c->dpos) - s->avail_in, prod = ao - s->avail_out;
         ADD(real_bytes, prod);
         c->dpos += cons;
@@ -1186,7 +1466,8 @@ static int step_drain(zs_ctx *c, z_streamp s, int flush) {
         s->total_in = tin; /* those bytes were already reported as consumed */
         if (cons || prod) progressed = 1;
         if (c->rec_on) {
-            if (prod && buf_append(&c->out, out0, prod, ZS_MAX_REC_OUT)) builder_off(c);
+            uint64_t out_lim = g_cfg.max_bytes < ZS_MAX_REC_OUT ? g_cfg.max_bytes : ZS_MAX_REC_OUT;
+            if (prod && (buf_append(&c->out, out0, prod, out_lim) || c->out.len + c->hin.len > g_cfg.max_bytes)) builder_off(c);
             else if (ret == Z_STREAM_END) {
                 c->ended = 1;
                 if (ck_push(c, c->dpos, c->out.len)) builder_off(c);
@@ -1216,7 +1497,7 @@ static int step_replay(zs_ctx *c, z_streamp s, int flush) {
     if (flush != Z_NO_FLUSH && flush != Z_SYNC_FLUSH) return fallback(c, s, flush, 2);
     uInt ao = s->avail_out;
     if (ao == 0) return Z_BUF_ERROR;
-    uint64_t t0 = now_ns();
+    uint64_t t0 = UNLIKELY(g_cfg.log) ? now_ns() : 0;
     uint64_t hlen = c->verified + c->slen;
     uint64_t want = c->delivered + ao;
     uint64_t T = want < r->out_total ? want : r->out_total;
@@ -1253,7 +1534,7 @@ static int step_replay(zs_ctx *c, z_streamp s, int flush) {
         ADD(hit_bytes, give);
     }
     s->data_type = r->data_type;
-    ADD(hit_ns, now_ns() - t0);
+    if (UNLIKELY(g_cfg.log)) atomic_fetch_add_explicit(&S.hit_ns, (unsigned long long)(now_ns() - t0), memory_order_relaxed);
     int at_end = c->delivered == r->out_total && c->verified + c->slen >= r->in_total;
     if (r->ended && at_end) return Z_STREAM_END;
     if (r->exhausted && at_end && s->avail_in == 0)
@@ -1282,8 +1563,12 @@ static int step_pending(zs_ctx *c, z_streamp s, int flush) {
         return zng_real_inflate(s, flush);
     }
     uint32_t klen = s->avail_in < ZS_KEYLEN ? s->avail_in : ZS_KEYLEN;
+    uint64_t khash = XXH3_64bits(s->next_in, klen);
     c->klen = klen;
-    c->key = XXH3_64bits(s->next_in, klen) ^ ((uint64_t)klen * 0x9E3779B97F4A7C15ull);
+    c->key = khash ^ ((uint64_t)klen * 0x9E3779B97F4A7C15ull);
+    c->key_hash = khash;
+    c->key_in_ptr = (const uint8_t *)s->next_in;
+    c->key_hash_valid = 1;
     zs_rec *r = idx_find(c->key, klen);
     if (r) {
         c->rec = r;
@@ -1292,16 +1577,24 @@ static int step_pending(zs_ctx *c, z_streamp s, int flush) {
         c->slen = 0;
         ADD(hit_streams, 1);
         maybe_write_log();
-        return step_replay(c, s, flush);
+        int rr = step_replay(c, s, flush);
+        c->key_hash_valid = 0;
+        return rr;
     }
     ADD(miss_streams, 1);
-    if (ensure_real_init(c, s) != Z_OK) return Z_MEM_ERROR;
+    if (ensure_real_init(c, s) != Z_OK) {
+        c->key_hash_valid = 0;
+        return Z_MEM_ERROR;
+    }
     if (recording_allowed()) {
         c->mode = M_RECORD;
         builder_on(c);
         ADD(rec_streams, 1);
-        return step_record(c, s, flush);
+        int rr = step_record(c, s, flush);
+        c->key_hash_valid = 0;
+        return rr;
     }
+    c->key_hash_valid = 0;
     c->mode = M_PASS;
     return zng_real_inflate(s, flush);
 }
