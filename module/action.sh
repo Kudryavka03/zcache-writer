@@ -23,5 +23,5 @@ for pkg in $(grep -v '^#' "$MODDIR/zcache.conf" | grep -v '=' | grep -v '^$' | c
     grep -q 'libz.so' /proc/$pid/maps && echo "libz mapped: $(grep 'libz.so' /proc/$pid/maps | awk '{print $6}' | sort -u | tr '\n' ' ')"
     for t in /proc/$pid/task/*; do [ "$(cat $t/comm 2>/dev/null)" = zcache-writer ] && echo "writer thread: $(basename $t)"; done
   fi
-  cat "/data/user/0/$pkg/zcache.log" 2>/dev/null || echo "(no zcache.log yet)"
+  cat "/data/user/0/$pkg/zlib_ng_zcache_stats.log" 2>/dev/null || echo "(no zlib_ng_zcache_stats.log yet)"
 done

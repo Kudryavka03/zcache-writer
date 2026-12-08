@@ -91,7 +91,7 @@ jobs:
 
           build_one() {
             local mode="$1"
-            local zip="release/zlib_ng_zcache_ksu_${mode}_v1.4.zip"
+            local zip="release/zlib_ng_zcache_ksu_${mode}_v1.7.zip"
             OUT_DIR="out/build_${mode}" OUT_ZIP="$zip" ZLIB_MODE="$mode" \
               ZNG_ARCH_FLAGS="$CUSTOM_FLAGS" ANDROID_API="$API" ./build.sh
             python3 scripts/verify_release.py "$zip"
@@ -123,4 +123,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: docs/RELEASE_NOTES.md
           files: release/*.zip
