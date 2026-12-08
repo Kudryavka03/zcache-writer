@@ -206,31 +206,31 @@ int main(int argc, char **argv) {
     double t;
     if (getenv("ZT_PROFILE")) {
         run_pass("P1 record", &SHIM, 1, PAT_64K, ref_full, NULL, 0, 1, 0);
-        shim_sync();
+        if (shim_sync) shim_sync();
         for (int k = 0; k < 10; k++) run_pass("P2 replay full 64K", &SHIM, 1, PAT_64K, ref_full, NULL, 0, 1, 0);
         if (atoi(getenv("ZT_PROFILE")) != 2) for (int k = 0; k < 10; k++) run_pass("P3 core full 64K", &CORE, 1, PAT_64K, ref_full, NULL, 0, 1, 0);
         return 0;
     }
 #define CHK(x) do { if ((x) < 0) fail++; } while (0)
     CHK(t = run_pass("S1 shim reach 64K   (record)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0));
-    shim_sync();
+    if (shim_sync) shim_sync();
     CHK(t = run_pass("S2 shim reach rand  (replay)", &SHIM, 0, PAT_RAND, ref_reach, NULL, 0, 3, 0));
     double t_hit = run_pass("S2b shim reach 64K  (replay)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0);
     CHK(t_hit);
     CHK(t = run_pass("S3 shim full 4K     (extend)", &SHIM, 1, PAT_4K, ref_full, NULL, 0, 1, 0));
-    shim_sync();
+    if (shim_sync) shim_sync();
     CHK(t = run_pass("S4 shim full rand   (replay)", &SHIM, 1, PAT_RAND, ref_full, NULL, 0, 4, 0));
     CHK(t = run_pass("S4b shim full 1M    (replay)", &SHIM, 1, PAT_1M, ref_full, NULL, 0, 1, 0));
     CHK(t = run_pass("S5 shim reach 64K   (partial)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0));
     CHK(t = run_pass("S7 shim reach 64K reuse(reset)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 1));
-    shim_sync();
+    if (shim_sync) shim_sync();
     double t_hit2 = run_pass("S8 shim reach 64K   (replay)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0);
     CHK(t_hit2);
     double t_hit3 = run_pass("S8b shim reach 64K  (replay)", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0);
     CHK(t_hit3);
     if (t_hit3 > 0 && t_hit3 < t_hit2) t_hit2 = t_hit3;
     CHK(t = run_pass("S6 shim reach corrupt/7", &SHIM, 0, PAT_64K, ref_cor, NULL, 7, 1, 0));
-    shim_sync();
+    if (shim_sync) shim_sync();
     CHK(t = run_pass("S9 shim reach 64K after corrupt", &SHIM, 0, PAT_64K, ref_reach, NULL, 0, 1, 0));
     if (threads > 0) {
         pthread_t th[16];

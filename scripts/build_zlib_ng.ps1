@@ -4,14 +4,16 @@ param(
     [string]$ArchFlags = "",
     [int]$AndroidApi = 0,
     [string]$ProfdataPath = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$EnableZcache
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "zlib-ng"
 if (-not $OutDir) { $OutDir = Join-Path $root "out\zlib-ng" }
-$buildDir = Join-Path $root "out\build-zlib-ng-$Profile"
+$suffix = if ($EnableZcache) { "-zcache" } else { "" }
+$buildDir = Join-Path $root "out\build-zlib-ng-$Profile$suffix"
 
 function Find-NdkRoot {
     $candidates = @()
@@ -137,7 +139,11 @@ switch ($Profile) {
 }
 
 if ($ProfdataPath) {
-    $cmakeArgs += @("-DZNG_PGO_MODE=USE", "-DZNG_PROFDATA_PATH=$ProfdataPath")
+    $cmakeArgs += @("-DZNG_PGO_MODE=USE", "-DZNG_PROFDATA_PATH=$($ProfdataPath -replace '\\','/')")
+}
+
+if ($EnableZcache) {
+    $cmakeArgs += @("-DZNG_ENABLE_ZCACHE=ON", "-DZNG_ZCACHE_ROOT=$($root -replace '\\','/')")
 }
 
 if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force }

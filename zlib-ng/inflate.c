@@ -19,6 +19,13 @@
 # undef inflateInit2
 #endif
 
+#ifdef ZNG_ENABLE_ZCACHE
+#define ZCACHE_RENAME_ZNG_INFLATE
+#include "zcache_real_api.h"
+#undef Z_EXPORT
+#define Z_EXPORT Z_INTERNAL
+#endif
+
 /* function prototypes */
 static int inflateStateCheck(PREFIX3(stream) *strm);
 static void updatewindow(PREFIX3(stream) *strm, const uint8_t *end, uint32_t len, int32_t cksum);

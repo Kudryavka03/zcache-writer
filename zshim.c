@@ -1,15 +1,15 @@
-// zshim.c - libz.so shim with a per-process decompression cache ("zcache").
+// zshim.c - merged zlib-ng + zcache decompression cache ("zcache").
 //
-// All zlib symbols are forwarded to the embedded zlib core (libzcore.so).
+// Compiled directly into libz.so alongside zlib-ng (no separate embedded ELF or
+// dlopen/dlsym shim, and no background writer thread).
 // For whitelisted processes, raw-deflate streams (inflateInit2_ with windowBits = -15,
 // which is how APK/ZIP entries are read) are cached at the *content* level:
 //   * the first time a compressed stream is decoded, its decompressed output and compressed
-//     input backup are packed page-aligned into per-process anonymous temp files (unlinked
+//     input backup are written synchronously into per-process anonymous temp files (unlinked
 //     immediately), together with 4 KiB XXH3 block hashes and checkpoints kept in memory;
 //   * when the same stream is decoded again, mincore() verifies residency on the contiguous
 //     output span: hot hits serve directly via single-span memcpy from read-only mmap;
-//     evicted/cold spans default to zero-stall direct zlib bypass plus large-file-priority
-//     batched background rewarming back into the page cache.
+//     evicted/cold spans default to zero-stall direct zlib-ng bypass.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -17,7 +17,6 @@
 #include <fcntl.h>
 #include <linux/falloc.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,8 +25,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/types.h>
@@ -35,25 +32,17 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "zlib.h"
-#include <android/dlext.h>
+#include "zcache_real_api.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
-#include "tramp_names.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define HIDDEN __attribute__((visibility("hidden")))
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
-#ifndef MADV_RANDOM
-#define MADV_RANDOM 1
-#endif
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
-#endif
-#ifndef MADV_POPULATE_READ
-#define MADV_POPULATE_READ 22
 #endif
 
 #define ZS_BLK 4096u                  /* verification block of compressed input */
@@ -64,7 +53,6 @@
 #define ZS_NBUCKET 4096u
 #define ZS_NCTX 1024u
 #define ZS_MAX_PER_KEY 4
-#define ZS_REWARM_IDLE_NS 20000000ull /* 20 ms quiet window before deferred background rewarm */
 
 enum { ZS_COLD_MMAP = 0, ZS_COLD_PREAD = 1, ZS_COLD_ADAPTIVE = 2, ZS_COLD_BYPASS = 3 };
 
@@ -78,62 +66,11 @@ enum { ZS_COLD_MMAP = 0, ZS_COLD_PREAD = 1, ZS_COLD_ADAPTIVE = 2, ZS_COLD_BYPASS
 #define ZS_LOG_TMP            "zlib_ng_zcache_stats.log.tmp"
 
 /* ------------------------------------------------------------------------- */
-/* data symbols (copies of zlib-ng's)                                         */
-EXPORT const char deflate_copyright[] =
-    " deflate 1.3.2 Copyright 1995-2026 Jean-loup Gailly and Mark Adler ";
-EXPORT const char inflate_copyright[] = " inflate 1.3.2 Copyright 1995-2026 Mark Adler ";
-EXPORT const char *const z_errmsg[10] = {
-    "need dictionary", "stream end", "", "file error", "stream error",
-    "data error", "insufficient memory", "buffer error", "incompatible version", ""};
-
-/* ------------------------------------------------------------------------- */
-/* real functions                                                             */
-HIDDEN void *zs_tramp_ptrs[ZS_NTRAMP];
-
-typedef int (*f_inflate)(z_streamp, int);
-typedef int (*f_init2)(z_streamp, int, const char *, int);
-typedef int (*f_init)(z_streamp, const char *, int);
-typedef int (*f_strm)(z_streamp);
-typedef int (*f_strm_int)(z_streamp, int);
-typedef int (*f_copy)(z_streamp, z_streamp);
-typedef int (*f_setdict)(z_streamp, const Bytef *, uInt);
-typedef int (*f_getdict)(z_streamp, Bytef *, uInt *);
-typedef int (*f_prime)(z_streamp, int, int);
-typedef long (*f_mark)(z_streamp);
-typedef int (*f_header)(z_streamp, gz_headerp);
-typedef unsigned long (*f_codes)(z_streamp);
-
-static struct {
-    f_inflate inflate;
-    f_init2 init2;
-    f_init init;
-    f_strm end, reset, resetkeep, sync, syncpoint;
-    f_strm_int reset2, undermine, validate;
-    f_copy copy;
-    f_setdict setdict;
-    f_getdict getdict;
-    f_prime prime;
-    f_mark mark;
-    f_header header;
-    f_codes codes;
-} R;
-
-static int zs_missing(void) { return Z_STREAM_ERROR; }
-
-static void zs_die(const char *msg) {
-    (void)!write(2, msg, strlen(msg));
-    abort();
-}
-
-__attribute__((constructor)) static void zs_load_core(void);
-
-/* The real zlib-ng library is embedded in this very file (appended at a 16 KiB aligned offset,
- * described by a trailer) and loaded straight from it, so the module only needs to replace
- * the single file /system/lib64/libz.so. */
+/* self-path discovery (used to read optional ZSHIMCONF trailer)               */
 static char g_self[512];
 
 /* optional ASCII config block appended by the module at boot:
- *   <core trailer> <config text> "ZSHIMCONF:%010d:%010d\n" (offset, length) */
+ *   <libz.so> <config text> "ZSHIMCONF:%010d:%010d\n" (offset, length) */
 static int zs_conf_block(int fd, off_t end, off_t *coff, off_t *clen) {
     char t[33];
     if (end < 32 || pread(fd, t, 32, end - 32) != 32 || memcmp(t, "ZSHIMCONF:", 10) || t[20] != ':' || t[31] != '\n')
@@ -145,72 +82,10 @@ static int zs_conf_block(int fd, off_t end, off_t *coff, off_t *clen) {
     return *coff >= 32 && *clen >= 0 && *coff + *clen + 32 == end;
 }
 
-static void *zs_load_embedded(void) {
+__attribute__((constructor)) static void zs_find_self(void) {
     Dl_info di;
-    if (!dladdr((void *)&zs_load_core, &di) || !di.dli_fname) return NULL;
-    snprintf(g_self, sizeof g_self, "%s", di.dli_fname);
-    int fd = open(di.dli_fname, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    struct { char magic[16]; uint64_t off, size; } tr;
-    void *h = NULL;
-    off_t end = lseek(fd, 0, SEEK_END), coff, clen;
-    if (zs_conf_block(fd, end, &coff, &clen)) end = coff; /* core trailer sits right before the config */
-    if (end > (off_t)sizeof tr && pread(fd, &tr, sizeof tr, end - (off_t)sizeof tr) == (ssize_t)sizeof tr &&
-        !memcmp(tr.magic, "ZSHIM-CORE-V1\0\0\0", 16) && tr.off % 16384 == 0 &&
-        tr.off + tr.size + sizeof tr <= (uint64_t)end) {
-        android_dlextinfo ex;
-        memset(&ex, 0, sizeof ex);
-        ex.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET;
-        ex.library_fd = fd;
-        ex.library_fd_offset = (off64_t)tr.off;
-        h = android_dlopen_ext("libzcore.so", RTLD_NOW | RTLD_LOCAL, &ex);
-    }
-    close(fd);
-    return h;
-}
-
-__attribute__((constructor)) static void zs_load_core(void) {
-    void *h = NULL;
-    if (getuid() == 0) {
-        const char *e = getenv("ZSHIM_CORE");
-        if (e && *e) h = dlopen(e, RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!h) h = zs_load_embedded();
-    if (!h) h = dlopen("/system/lib64/libzcore.so", RTLD_NOW | RTLD_LOCAL);
-    if (!h) zs_die("zshim: cannot load the embedded zlib-ng core\n");
-    for (int i = 0; i < ZS_NTRAMP; i++) {
-        void *p = dlsym(h, zs_tramp_names[i]);
-        zs_tramp_ptrs[i] = p ? p : (void *)zs_missing;
-    }
-#define LOAD(field, name)                                   \
-    do {                                                    \
-        R.field = (__typeof__(R.field))dlsym(h, name);      \
-        if (!R.field) zs_die("zshim: missing " name "\n");  \
-    } while (0)
-#define LOAD_OPT(field, name)                               \
-    do {                                                    \
-        R.field = (__typeof__(R.field))dlsym(h, name);      \
-    } while (0)
-    LOAD(inflate, "inflate");
-    LOAD(init2, "inflateInit2_");
-    LOAD(init, "inflateInit_");
-    LOAD(end, "inflateEnd");
-    LOAD(reset, "inflateReset");
-    LOAD_OPT(resetkeep, "inflateResetKeep");
-    LOAD(sync, "inflateSync");
-    LOAD(syncpoint, "inflateSyncPoint");
-    LOAD(reset2, "inflateReset2");
-    LOAD_OPT(undermine, "inflateUndermine");
-    LOAD_OPT(validate, "inflateValidate");
-    LOAD(copy, "inflateCopy");
-    LOAD(setdict, "inflateSetDictionary");
-    LOAD(getdict, "inflateGetDictionary");
-    LOAD(prime, "inflatePrime");
-    LOAD(mark, "inflateMark");
-    LOAD(header, "inflateGetHeader");
-    LOAD_OPT(codes, "inflateCodesUsed");
-#undef LOAD
-#undef LOAD_OPT
+    if (dladdr((void *)&zs_find_self, &di) && di.dli_fname)
+        snprintf(g_self, sizeof g_self, "%s", di.dli_fname);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -243,9 +118,8 @@ static uint32_t g_page_size = 4096u;
 static const uint8_t *g_data_map;
 static uint64_t g_data_map_len;
 static atomic_ullong g_file_end;
-static volatile uint8_t g_pop_sink;
 static atomic_llong g_live_bytes;     /* bytes reserved in out + in arenas */
-static atomic_llong g_inflight_bytes; /* bytes held in staging/writer chunks */
+static atomic_llong g_inflight_bytes; /* bytes held in staging chunks */
 static atomic_int g_rec_disabled;
 static atomic_ullong g_rec_id;
 static pthread_key_t g_tls_key;
@@ -298,8 +172,8 @@ static int pread_full(void *buf, size_t len, uint64_t off) {
 }
 
 /* ---- staging chunk pool + contiguous page-granularity arena allocator ---- */
-#define ZS_POOL_MAX 512                  /* 32 MiB reusable warm chunk pool */
-#define ZS_INFLIGHT_MAX (160ull << 20)   /* max staging + queued write memory */
+#define ZS_POOL_MAX 128                  /* 8 MiB reusable warm chunk pool */
+#define ZS_INFLIGHT_MAX (160ull << 20)   /* max staging memory */
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_pool[ZS_POOL_MAX];
 static int g_pool_idle;
@@ -334,12 +208,6 @@ static void chunk_put(uint8_t *p) {
     pthread_mutex_unlock(&g_pool_lock);
     if (!pooled) free(p);
     atomic_fetch_sub_explicit(&g_inflight_bytes, (long long)ZS_EXT, memory_order_relaxed);
-}
-
-static void pool_trim(void) {
-    pthread_mutex_lock(&g_pool_lock);
-    while (g_pool_idle) free(g_pool[--g_pool_idle]);
-    pthread_mutex_unlock(&g_pool_lock);
 }
 
 static inline uint64_t align_up_u64(uint64_t v, uint64_t align) {
@@ -511,97 +379,10 @@ static int pwritev_chunks(int fd, uint8_t *const *chunks, uint32_t nchunks,
     return 0;
 }
 
-/* ---- background writer: immediate commit/punch/populate + idle-gated rewarm ---- */
+/* ---- synchronous record structures ---- */
 struct zs_rec;
 static void idx_publish(struct zs_rec *n);
 static void rec_release(struct zs_rec *r);
-enum { W_COMMIT, W_PUNCH, W_POPULATE, W_REWARM };
-typedef struct zs_wj {
-    struct zs_wj *next;
-    int type;
-    struct zs_rec *rec;
-    uint8_t **out_chunks, **in_chunks;
-    uint32_t nout, nin;
-    uint64_t out_off, out_len;
-    uint64_t in_off, in_len;
-} zs_wj;
-
-static pthread_mutex_t g_q_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_q_cond = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t g_q_idle = PTHREAD_COND_INITIALIZER;
-static zs_wj *g_q_head, *g_q_tail;
-static zs_wj *g_rw_hi_head, *g_rw_hi_tail; /* >= 256 KiB streams (>= 1 MiB prepended) */
-static zs_wj *g_rw_lo_head, *g_rw_lo_tail; /* < 256 KiB streams */
-static int g_q_busy;
-static int g_sync_waiters;
-static int g_writer_ok;
-static atomic_ullong g_activity;
-static atomic_ullong g_fg_bypass_ns;
-
-static inline int rw_has_jobs(void) { return g_rw_hi_head != NULL || g_rw_lo_head != NULL; }
-
-static void q_push(zs_wj *j) {
-    j->next = NULL;
-    pthread_mutex_lock(&g_q_lock);
-    if (g_q_tail) g_q_tail->next = j; else g_q_head = j;
-    g_q_tail = j;
-    pthread_cond_signal(&g_q_cond);
-    pthread_mutex_unlock(&g_q_lock);
-}
-
-static void q_push_rw(zs_wj *j) {
-    j->next = NULL;
-    uint64_t sz = j->out_len;
-    pthread_mutex_lock(&g_q_lock);
-    int was_empty = !rw_has_jobs();
-    if (sz >= (1ull << 20)) {
-        j->next = g_rw_hi_head;
-        g_rw_hi_head = j;
-        if (!g_rw_hi_tail) g_rw_hi_tail = j;
-    } else if (sz >= (256ull << 10)) {
-        if (g_rw_hi_tail) g_rw_hi_tail->next = j; else g_rw_hi_head = j;
-        g_rw_hi_tail = j;
-    } else {
-        if (g_rw_lo_tail) g_rw_lo_tail->next = j; else g_rw_lo_head = j;
-        g_rw_lo_tail = j;
-    }
-    if (was_empty || g_sync_waiters > 0) pthread_cond_signal(&g_q_cond);
-    pthread_mutex_unlock(&g_q_lock);
-}
-
-/* Pre-fault read-only PTEs for an output range on the background writer thread. */
-static void populate_map_range(uint64_t off, uint64_t len) {
-    static atomic_int no_madv_pop;
-    const uint8_t *pmap = g_data_map;
-    if (!pmap || len == 0 || off >= g_data_map_len) return;
-    size_t n = (off + len <= g_data_map_len) ? (size_t)len : (size_t)(g_data_map_len - off);
-    if (!atomic_load_explicit(&no_madv_pop, memory_order_relaxed)) {
-        if (madvise((void *)(pmap + off), n, MADV_POPULATE_READ) == 0) return;
-        if (errno == EINVAL || errno == ENOSYS)
-            atomic_store_explicit(&no_madv_pop, 1, memory_order_relaxed);
-    }
-    uint8_t acc = 0;
-    uint32_t ps = g_page_size ? g_page_size : 4096u;
-    for (size_t p = 0; p < n; p += ps) acc ^= pmap[off + p];
-    acc ^= pmap[off + n - 1];
-    g_pop_sink ^= acc;
-}
-
-static void w_punch_spans(uint64_t out_off, uint64_t out_len, uint64_t in_off, uint64_t in_len) {
-    if (out_len == 0 && in_len == 0) return;
-    zs_wj *j = (zs_wj *)calloc(1, sizeof *j);
-    if (!j) {
-        arena_punch(g_fd, &g_out_arena, out_off, out_len);
-        arena_punch(g_in_fd, &g_in_arena, in_off, in_len);
-        return;
-    }
-    j->type = W_PUNCH;
-    j->out_off = out_off;
-    j->out_len = out_len;
-    j->in_off = in_off;
-    j->in_len = in_len;
-    q_push(j);
-}
 
 /* in-memory staged byte sequence during M_RECORD */
 typedef struct {
@@ -613,10 +394,6 @@ typedef struct {
 static void buf_abort(zs_buf *q) {
     for (uint32_t i = 0; i < q->n; i++) chunk_put(q->chunks[i]);
     free(q->chunks);
-    memset(q, 0, sizeof *q);
-}
-
-static void buf_forget(zs_buf *q) { /* ownership moved elsewhere */
     memset(q, 0, sizeof *q);
 }
 
@@ -661,7 +438,7 @@ typedef struct zs_rec {
     uint32_t nck, nbh;
     zs_ck *ck;
     uint64_t *bh;
-    atomic_int pop_pending, rewarm_pending, dead;
+    atomic_int dead;
     atomic_int refs;
 } zs_rec;
 
@@ -672,7 +449,8 @@ static inline uint32_t bucket_of(uint64_t key) { return (uint32_t)(key ^ (key >>
 
 static void rec_release(zs_rec *r) {
     if (r && atomic_fetch_sub(&r->refs, 1) == 1) {
-        w_punch_spans(r->out_off, r->out_total, r->in_off, r->in_total);
+        arena_punch(g_fd, &g_out_arena, r->out_off, r->out_total);
+        arena_punch(g_in_fd, &g_in_arena, r->in_off, r->in_total);
         free(r->ck);
         free(r->bh);
         free(r);
@@ -836,21 +614,6 @@ static void builder_on(zs_ctx *c) {
 static void ctx_clear(zs_ctx *c) {
     builder_off(c);
     free(c->pend);
-    if (c->use_pread && c->rec && !atomic_load_explicit(&c->rec->dead, memory_order_relaxed)) {
-        int exp = 0;
-        if (atomic_compare_exchange_strong_explicit(&c->rec->pop_pending, &exp, 1,
-                                                    memory_order_acq_rel, memory_order_relaxed)) {
-            zs_wj *j = (zs_wj *)calloc(1, sizeof *j);
-            if (j) {
-                j->type = W_POPULATE;
-                j->rec = c->rec;
-                atomic_fetch_add(&c->rec->refs, 1);
-                q_push(j);
-            } else {
-                atomic_store_explicit(&c->rec->pop_pending, 0, memory_order_relaxed);
-            }
-        }
-    }
     rec_release(c->rec);
     c->pend = NULL;
     c->plen = c->dpos = 0;
@@ -1102,7 +865,6 @@ static int zs_decide(char *pkg, size_t pkgcap) {
 }
 
 static void atfork_prepare(void) {
-    pthread_mutex_lock(&g_q_lock);
     pthread_mutex_lock(&g_idx_lock);
     pthread_mutex_lock(&g_ctx_lock);
     pthread_mutex_lock(&g_out_arena.lock);
@@ -1115,7 +877,6 @@ static void atfork_parent(void) {
     pthread_mutex_unlock(&g_out_arena.lock);
     pthread_mutex_unlock(&g_ctx_lock);
     pthread_mutex_unlock(&g_idx_lock);
-    pthread_mutex_unlock(&g_q_lock);
 }
 static void atfork_child(void) {
     pthread_mutex_unlock(&g_pool_lock);
@@ -1123,7 +884,6 @@ static void atfork_child(void) {
     pthread_mutex_unlock(&g_out_arena.lock);
     pthread_mutex_unlock(&g_ctx_lock);
     pthread_mutex_unlock(&g_idx_lock);
-    pthread_mutex_unlock(&g_q_lock);
     /* a forked child shares the parent's temp file: never write to it from there */
     atomic_store(&g_rec_disabled, 1);
     g_data_map = NULL;
@@ -1214,215 +974,22 @@ static void write_log(void) {
     rename(tmp, dst);
 }
 
-static void fadvise_willneed_sliced(int fd, uint64_t off, uint64_t len) {
-    const uint64_t slice = 1ull << 20;
-    while (len) {
-        uint64_t k = len > slice ? slice : len;
-        posix_fadvise(fd, (off_t)off, (off_t)k, POSIX_FADV_WILLNEED);
-        off += k;
-        len -= k;
-    }
-}
-
-/* the writer must not inherit an elevated priority / uclamp / CPU pin from the game thread */
-static void writer_sched_normal(void) {
-    setpriority(PRIO_PROCESS, 0, 0);
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
-    if (ncpu <= 0 || ncpu > CPU_SETSIZE) ncpu = 8;
-    for (long i = 0; i < ncpu; i++) CPU_SET((int)i, &cs);
-    sched_setaffinity(0, sizeof cs, &cs);
-    struct {
-        uint32_t size, policy;
-        uint64_t flags;
-        int32_t nice;
-        uint32_t prio;
-        uint64_t runtime, deadline, period;
-        uint32_t util_min, util_max;
-    } a;
-    memset(&a, 0, sizeof a);
-    a.size = sizeof a;
-    a.flags = 0x08 | 0x10 | 0x20 | 0x40; /* KEEP_POLICY|KEEP_PARAMS|UTIL_CLAMP_MIN|UTIL_CLAMP_MAX */
-    a.util_min = 0;
-    a.util_max = 1024;
-    syscall(__NR_sched_setattr, 0, &a, 0);
-}
-
-static void *writer_main(void *arg) {
-    (void)arg;
-    prctl(PR_SET_NAME, "zcache-writer");
-    writer_sched_normal();
-    unsigned long long last_sig = ~0ull, last_act = 0;
-    int idle_ticks = 0;
-    for (;;) {
-        zs_wj *j = NULL;
-        pthread_mutex_lock(&g_q_lock);
-        for (;;) {
-            if (g_q_head) {
-                j = g_q_head;
-                g_q_head = j->next;
-                if (!g_q_head) g_q_tail = NULL;
-                g_q_busy = 1;
-                break;
-            }
-            if (rw_has_jobs()) {
-                uint64_t now = now_ns();
-                uint64_t fg = atomic_load_explicit(&g_fg_bypass_ns, memory_order_relaxed);
-                uint64_t elapsed = (now >= fg) ? (now - fg) : 0;
-                if (g_sync_waiters > 0 || elapsed >= ZS_REWARM_IDLE_NS) {
-                    zs_wj *rw_batch[64];
-                    int nrw = 0;
-                    uint64_t batch_bytes = 0;
-                    while (rw_has_jobs() && nrw < 64 && (nrw == 0 || batch_bytes < (16ull << 20))) {
-                        zs_wj *rj;
-                        if (g_rw_hi_head) {
-                            rj = g_rw_hi_head;
-                            g_rw_hi_head = rj->next;
-                            if (!g_rw_hi_head) g_rw_hi_tail = NULL;
-                        } else {
-                            rj = g_rw_lo_head;
-                            g_rw_lo_head = rj->next;
-                            if (!g_rw_lo_head) g_rw_lo_tail = NULL;
-                        }
-                        rw_batch[nrw++] = rj;
-                        batch_bytes += rj->rec->out_total;
-                    }
-                    for (int a = 1; a < nrw; a++) {
-                        zs_wj *key_j = rw_batch[a];
-                        uint64_t key_off = key_j->rec->out_off;
-                        int b = a - 1;
-                        while (b >= 0 && rw_batch[b]->rec->out_off > key_off) {
-                            rw_batch[b + 1] = rw_batch[b];
-                            b--;
-                        }
-                        rw_batch[b + 1] = key_j;
-                    }
-                    g_q_busy = 1;
-                    pthread_mutex_unlock(&g_q_lock);
-
-                    int dis = atomic_load_explicit(&g_rec_disabled, memory_order_relaxed);
-                    if (!dis) {
-                        for (int bi = 0; bi < nrw; bi++) {
-                            zs_rec *rr = rw_batch[bi]->rec;
-                            if (!atomic_load_explicit(&rr->dead, memory_order_relaxed))
-                                fadvise_willneed_sliced(g_fd, rr->out_off, rr->out_total);
-                        }
-                    }
-                    for (int bi = 0; bi < nrw; bi++) {
-                        zs_wj *rj = rw_batch[bi];
-                        zs_rec *rr = rj->rec;
-                        atomic_store_explicit(&rr->rewarm_pending, 0, memory_order_release);
-                        if (!dis && !atomic_load_explicit(&rr->dead, memory_order_relaxed)) {
-                            populate_map_range(rr->out_off, rr->out_total);
-                            ADD(rewarm_streams, 1);
-                        }
-                        rec_release(rr);
-                        free(rj);
-                    }
-                    atomic_fetch_add(&g_activity, (unsigned long long)nrw);
-                    pthread_mutex_lock(&g_q_lock);
-                    g_q_busy = 0;
-                    if (!g_q_head && !rw_has_jobs()) pthread_cond_broadcast(&g_q_idle);
-                    pthread_mutex_unlock(&g_q_lock);
-                    continue;
-                }
-                uint64_t rem = ZS_REWARM_IDLE_NS - elapsed;
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += (long)rem;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec += ts.tv_nsec / 1000000000L;
-                    ts.tv_nsec %= 1000000000L;
-                }
-                pthread_cond_timedwait(&g_q_cond, &g_q_lock, &ts);
-                continue;
-            }
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 5;
-            if (pthread_cond_timedwait(&g_q_cond, &g_q_lock, &ts) == ETIMEDOUT && !g_q_head && !rw_has_jobs()) {
-                pthread_mutex_unlock(&g_q_lock);
-                unsigned long long sig = S.rec_submit + S.hit_streams * 7 + S.miss_streams * 13 +
-                                         S.fb_diverge + S.fb_extend + S.fb_other + S.real_bytes +
-                                         S.hit_bytes + S.rec_drop + S.cold_pread_streams +
-                                         S.cold_bypass_streams + S.rewarm_streams;
-                if (g_cfg.log && sig != last_sig) {
-                    write_log();
-                    last_sig = sig;
-                }
-                unsigned long long act = atomic_load(&g_activity);
-                if (act == last_act) {
-                    if (++idle_ticks >= 2) pool_trim(); /* give the buffers back after ~10 s idle */
-                } else {
-                    idle_ticks = 0;
-                    last_act = act;
-                }
-                pthread_mutex_lock(&g_q_lock);
-            }
-        }
-        pthread_mutex_unlock(&g_q_lock);
-
-        switch (j->type) {
-        case W_COMMIT: {
-            zs_rec *r = j->rec;
-            int ok = !atomic_load_explicit(&g_rec_disabled, memory_order_relaxed);
-            if (ok && pwritev_chunks(g_fd, j->out_chunks, j->nout, r->out_total, r->out_off) != 0) ok = 0;
-            if (ok) {
-                populate_map_range(r->out_off, r->out_total);
-                unsigned long long end = (unsigned long long)align_up_u64(r->out_off + r->out_total, g_page_size);
-                unsigned long long cur = atomic_load_explicit(&g_file_end, memory_order_relaxed);
-                while (end > cur &&
-                       !atomic_compare_exchange_weak_explicit(&g_file_end, &cur, end,
-                                                              memory_order_release, memory_order_relaxed)) {
-                }
-                if (r->in_total &&
-                    pwritev_chunks(g_in_fd, j->in_chunks, j->nin, r->in_total, r->in_off) != 0)
-                    ok = 0;
-            }
-            for (uint32_t i = 0; i < j->nout; i++) chunk_put(j->out_chunks[i]);
-            for (uint32_t i = 0; i < j->nin; i++) chunk_put(j->in_chunks[i]);
-            free(j->out_chunks);
-            free(j->in_chunks);
-            if (ok) {
-                idx_publish(r);
-            } else {
-                atomic_store(&g_rec_disabled, 1);
-                atomic_store_explicit(&r->dead, 1, memory_order_relaxed);
-                rec_release(r);
-            }
-            break;
-        }
-        case W_PUNCH:
-            arena_punch(g_fd, &g_out_arena, j->out_off, j->out_len);
-            arena_punch(g_in_fd, &g_in_arena, j->in_off, j->in_len);
-            break;
-        case W_POPULATE:
-            atomic_store_explicit(&j->rec->pop_pending, 0, memory_order_release);
-            if (!atomic_load_explicit(&j->rec->dead, memory_order_relaxed) &&
-                !atomic_load_explicit(&g_rec_disabled, memory_order_relaxed))
-                populate_map_range(j->rec->out_off, j->rec->out_total);
-            rec_release(j->rec);
-            break;
-        case W_REWARM:
-            atomic_store_explicit(&j->rec->rewarm_pending, 0, memory_order_release);
-            if (!atomic_load_explicit(&j->rec->dead, memory_order_relaxed) &&
-                !atomic_load_explicit(&g_rec_disabled, memory_order_relaxed)) {
-                populate_map_range(j->rec->out_off, j->rec->out_total);
-                ADD(rewarm_streams, 1);
-            }
-            rec_release(j->rec);
-            break;
-        }
-        free(j);
-        atomic_fetch_add(&g_activity, 1);
-
-        pthread_mutex_lock(&g_q_lock);
-        g_q_busy = 0;
-        if (!g_q_head && !rw_has_jobs()) pthread_cond_broadcast(&g_q_idle);
-        pthread_mutex_unlock(&g_q_lock);
-    }
-    return NULL;
+static void maybe_write_log(void) {
+    if (LIKELY(!g_cfg.log)) return;
+    static atomic_ullong g_last_log_ns;
+    static atomic_ullong g_last_sig;
+    uint64_t now = now_ns();
+    unsigned long long prev = atomic_load_explicit(&g_last_log_ns, memory_order_relaxed);
+    if (now >= prev && now - prev < 5000000000ull) return;
+    if (!atomic_compare_exchange_strong_explicit(&g_last_log_ns, &prev, (unsigned long long)now,
+                                                 memory_order_relaxed, memory_order_relaxed))
+        return;
+    unsigned long long sig = S.rec_submit + S.hit_streams * 7 + S.miss_streams * 13 +
+                             S.fb_diverge + S.fb_extend + S.fb_other + S.real_bytes +
+                             S.hit_bytes + S.rec_drop + S.cold_pread_streams +
+                             S.cold_bypass_streams;
+    unsigned long long old_sig = atomic_exchange_explicit(&g_last_sig, sig, memory_order_relaxed);
+    if (sig != old_sig) write_log();
 }
 
 static int is_digits_dot_bin(const char *p) {
@@ -1523,15 +1090,6 @@ static int zs_engine_init(const char *pkg) {
         }
     }
     atomic_store(&g_rec_disabled, g_cfg.max_bytes == 0);
-    if (!g_writer_ok) {
-        pthread_t t;
-        pthread_attr_t a;
-        pthread_attr_init(&a);
-        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        g_writer_ok = pthread_create(&t, &a, writer_main, NULL) == 0;
-        pthread_attr_destroy(&a);
-    }
-    if (!g_writer_ok) atomic_store(&g_rec_disabled, 1);
     return 0;
 }
 
@@ -1564,7 +1122,8 @@ static int zs_engaged(void) {
     return r;
 }
 
-/* test hooks */
+#ifdef ZCACHE_TEST_EXPORTS
+/* test hooks (compiled out of production libz.so unless ZCACHE_TEST_EXPORTS is enabled) */
 EXPORT void zcache_test_stats(unsigned long long *o) {
     o[0] = S.hit_streams; o[1] = S.miss_streams; o[2] = S.rec_drop; o[3] = S.fb_diverge;
     o[4] = S.fb_extend; o[5] = S.fb_other; o[6] = S.hit_bytes; o[7] = S.real_bytes;
@@ -1578,12 +1137,6 @@ EXPORT void zcache_test_cold_stats(unsigned long long *o) {
     o[5] = (unsigned long long)atomic_load_explicit(&g_live_bytes, memory_order_relaxed);
 }
 EXPORT void zcache_test_sync(void) {
-    pthread_mutex_lock(&g_q_lock);
-    g_sync_waiters++;
-    if (rw_has_jobs()) pthread_cond_signal(&g_q_cond);
-    while (g_q_head || rw_has_jobs() || g_q_busy) pthread_cond_wait(&g_q_idle, &g_q_lock);
-    g_sync_waiters--;
-    pthread_mutex_unlock(&g_q_lock);
 }
 
 static void evict_map_span(uint64_t off, uint64_t len) {
@@ -1659,6 +1212,7 @@ EXPORT long zcache_test_evict(int pct) {
     free(vec);
     return res;
 }
+#endif /* ZCACHE_TEST_EXPORTS */
 
 /* ------------------------------------------------------------------------- */
 /* stream finalisation: turn a recording into a published record              */
@@ -1692,40 +1246,52 @@ static void ctx_finish(zs_ctx *c) {
     if (r) {
         uint64_t out_off = arena_alloc(&g_out_arena, out_total);
         uint64_t in_off = (out_off != UINT64_MAX && in_total) ? arena_alloc(&g_in_arena, in_total) : 0;
-        zs_wj *j = (out_off != UINT64_MAX && in_off != UINT64_MAX) ? (zs_wj *)calloc(1, sizeof *j) : NULL;
-        if (j) {
-            r->id = atomic_fetch_add(&g_rec_id, 1) + 1;
-            r->key = c->key;
-            r->klen = c->klen;
-            r->ended = c->ended;
-            r->exhausted = c->exhausted;
-            r->data_type = c->data_type;
-            r->in_total = in_total;
-            r->out_total = out_total;
-            r->out_off = out_off;
-            r->in_off = in_off;
-            r->nck = c->nck;
-            r->ck = c->ck;
-            r->nbh = nbh;
-            r->bh = c->bh;
-            atomic_init(&r->refs, 1);
+        if (out_off != UINT64_MAX && in_off != UINT64_MAX) {
+            int wok = !atomic_load_explicit(&g_rec_disabled, memory_order_relaxed);
+            if (wok && pwritev_chunks(g_fd, c->out.chunks, c->out.n, out_total, out_off) != 0) wok = 0;
+            if (wok) {
+                unsigned long long end = (unsigned long long)align_up_u64(out_off + out_total, g_page_size);
+                unsigned long long cur = atomic_load_explicit(&g_file_end, memory_order_relaxed);
+                while (end > cur &&
+                       !atomic_compare_exchange_weak_explicit(&g_file_end, &cur, end,
+                                                              memory_order_release, memory_order_relaxed)) {
+                }
+                if (in_total && pwritev_chunks(g_in_fd, c->hin.chunks, c->hin.n, in_total, in_off) != 0)
+                    wok = 0;
+            }
+            buf_abort(&c->out);
+            buf_abort(&c->hin);
+            if (wok) {
+                r->id = atomic_fetch_add(&g_rec_id, 1) + 1;
+                r->key = c->key;
+                r->klen = c->klen;
+                r->ended = c->ended;
+                r->exhausted = c->exhausted;
+                r->data_type = c->data_type;
+                r->in_total = in_total;
+                r->out_total = out_total;
+                r->out_off = out_off;
+                r->in_off = in_off;
+                r->nck = c->nck;
+                r->ck = c->ck;
+                r->nbh = nbh;
+                r->bh = c->bh;
+                atomic_init(&r->refs, 1);
 
-            j->type = W_COMMIT;
-            j->rec = r;
-            j->out_chunks = c->out.chunks;
-            j->nout = c->out.n;
-            j->in_chunks = c->hin.chunks;
-            j->nin = c->hin.n;
-
-            c->ck = NULL;
-            c->bh = NULL;
-            c->nck = c->ckcap = c->nbh = c->bhcap = 0;
-            buf_forget(&c->hin);
-            buf_forget(&c->out);
-            c->rec_on = 0;
-            ADD(rec_submit, 1);
-            ADD(rec_out_bytes, out_total);
-            q_push(j);
+                c->ck = NULL;
+                c->bh = NULL;
+                c->nck = c->ckcap = c->nbh = c->bhcap = 0;
+                c->rec_on = 0;
+                ADD(rec_submit, 1);
+                ADD(rec_out_bytes, out_total);
+                idx_publish(r);
+            } else {
+                atomic_store(&g_rec_disabled, 1);
+                arena_punch(g_fd, &g_out_arena, out_off, out_total);
+                if (in_total) arena_punch(g_in_fd, &g_in_arena, in_off, in_total);
+                free(r);
+                ADD(rec_drop, 1);
+            }
         } else {
             if (out_off != UINT64_MAX) arena_punch(-1, &g_out_arena, out_off, out_total);
             if (in_off != UINT64_MAX && in_total) arena_punch(-1, &g_in_arena, in_off, in_total);
@@ -1736,6 +1302,7 @@ static void ctx_finish(zs_ctx *c) {
         ADD(rec_drop, 1);
     }
     ctx_clear(c);
+    maybe_write_log();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1746,7 +1313,7 @@ static int step_record(zs_ctx *c, z_streamp s, int flush) {
     uint8_t *out0 = (uint8_t *)s->next_out;
     uInt ao = s->avail_out;
     uint64_t t0 = now_ns();
-    int ret = R.inflate(s, flush);
+    int ret = zng_real_inflate(s, flush);
     uInt cons = ai - s->avail_in, prod = ao - s->avail_out;
     ADD(real_ns, now_ns() - t0);
     ADD(real_bytes, prod);
@@ -1896,7 +1463,7 @@ static int ensure_real_init(zs_ctx *c, z_streamp s) {
     int dt = s->data_type;
     uLong adler = s->adler;
     s->state = NULL;
-    int rc = R.init2(s, -MAX_WBITS, c->ver[0] ? c->ver : ZLIB_VERSION, (int)sizeof(z_stream));
+    int rc = zng_real_inflateInit2_(s, -MAX_WBITS, c->ver[0] ? c->ver : ZLIB_VERSION, (int)sizeof(z_stream));
     s->next_in = uin;
     s->avail_in = uai;
     s->next_out = uout;
@@ -1944,7 +1511,7 @@ static int rebuild(zs_ctx *c, z_streamp s, int capture) {
         s->avail_in = (uInt)(plen - pos);
         s->next_out = tmp;
         s->avail_out = cap;
-        int ret = R.inflate(s, Z_NO_FLUSH);
+        int ret = zng_real_inflate(s, Z_NO_FLUSH);
         uInt cons = (uInt)(plen - pos) - s->avail_in, p = cap - s->avail_out;
         pos += cons;
         prod += p;
@@ -2015,7 +1582,7 @@ static int step_drain(zs_ctx *c, z_streamp s, int flush) {
         s->next_in = c->pend + c->dpos;
         s->avail_in = (uInt)(c->plen - c->dpos);
         uint64_t t0 = now_ns();
-        int ret = R.inflate(s, flush);
+        int ret = zng_real_inflate(s, flush);
         ADD(real_ns, now_ns() - t0);
         uInt cons = (uInt)(c->plen - c->dpos) - s->avail_in, prod = ao - s->avail_out;
         ADD(real_bytes, prod);
@@ -2045,7 +1612,7 @@ static int step_drain(zs_ctx *c, z_streamp s, int flush) {
     if (s->avail_out == 0) return progressed ? Z_OK : Z_BUF_ERROR;
     int r2;
     if (c->mode == M_RECORD) r2 = step_record(c, s, flush);
-    else r2 = R.inflate(s, flush);
+    else r2 = zng_real_inflate(s, flush);
     if (r2 == Z_BUF_ERROR && progressed) return Z_OK;
     return r2;
 }
@@ -2155,34 +1722,15 @@ static void check_rec_residency(const zs_rec *r, uint64_t *out_npages, uint64_t 
     *out_resident = res;
 }
 
-static void queue_deferred_rewarm(zs_rec *r) {
-    atomic_store_explicit(&g_fg_bypass_ns, now_ns(), memory_order_relaxed);
-    if (atomic_load_explicit(&r->dead, memory_order_relaxed)) return;
-    int exp = 0;
-    if (atomic_compare_exchange_strong_explicit(&r->rewarm_pending, &exp, 1,
-                                                memory_order_acq_rel, memory_order_relaxed)) {
-        zs_wj *j = (zs_wj *)calloc(1, sizeof *j);
-        if (j) {
-            j->type = W_REWARM;
-            j->rec = r;
-            j->out_len = r->out_total;
-            atomic_fetch_add(&r->refs, 1);
-            q_push_rw(j);
-        } else {
-            atomic_store_explicit(&r->rewarm_pending, 0, memory_order_relaxed);
-        }
-    }
-}
-
 static int step_pending(zs_ctx *c, z_streamp s, int flush) {
     if (s->avail_in == 0) {
         if (ensure_real_init(c, s) != Z_OK) return Z_MEM_ERROR;
-        return R.inflate(s, flush); /* state stays fresh */
+        return zng_real_inflate(s, flush); /* state stays fresh */
     }
     if (s->avail_out == 0 || (flush != Z_NO_FLUSH && flush != Z_SYNC_FLUSH)) {
         if (ensure_real_init(c, s) != Z_OK) return Z_MEM_ERROR;
         c->mode = M_PASS;
-        return R.inflate(s, flush);
+        return zng_real_inflate(s, flush);
     }
     uint32_t klen = s->avail_in < ZS_KEYLEN ? s->avail_in : ZS_KEYLEN;
     c->klen = klen;
@@ -2208,12 +1756,12 @@ static int step_pending(zs_ctx *c, z_streamp s, int flush) {
                         rec_release(r);
                         return Z_MEM_ERROR;
                     }
-                    queue_deferred_rewarm(r);
                     rec_release(r);
                     c->rec = NULL;
                     c->mode = M_PASS;
                     ADD(cold_bypass_streams, 1);
-                    return R.inflate(s, flush);
+                    maybe_write_log();
+                    return zng_real_inflate(s, flush);
                 }
                 c->use_pread = 1;
                 ADD(cold_pread_streams, 1);
@@ -2226,6 +1774,7 @@ static int step_pending(zs_ctx *c, z_streamp s, int flush) {
         c->delivered = c->verified = 0;
         c->slen = 0;
         ADD(hit_streams, 1);
+        maybe_write_log();
         return step_replay(c, s, flush);
     }
     ADD(miss_streams, 1);
@@ -2237,7 +1786,7 @@ static int step_pending(zs_ctx *c, z_streamp s, int flush) {
         return step_record(c, s, flush);
     }
     c->mode = M_PASS;
-    return R.inflate(s, flush);
+    return zng_real_inflate(s, flush);
 }
 
 /* bring the real state in sync (used before non-inflate calls on a stream) */
@@ -2265,16 +1814,16 @@ static int ctx_detach(z_streamp s) {
 /* exported zlib API                                                          */
 EXPORT int inflate(z_streamp s, int flush) {
     if (LIKELY(atomic_load_explicit(&g_nctx, memory_order_relaxed) == 0) || UNLIKELY(!s))
-        return R.inflate(s, flush);
+        return zng_real_inflate(s, flush);
     zs_ctx *c = ctx_get(s);
-    if (!c) return R.inflate(s, flush);
+    if (!c) return zng_real_inflate(s, flush);
     switch (c->mode) {
     case M_PENDING: return step_pending(c, s, flush);
     case M_RECORD: return step_record(c, s, flush);
     case M_REPLAY: return step_replay(c, s, flush);
     case M_DRAIN: return step_drain(c, s, flush);
     case M_BROKEN: return Z_STREAM_ERROR;
-    default: return R.inflate(s, flush);
+    default: return zng_real_inflate(s, flush);
     }
 }
 
@@ -2303,7 +1852,7 @@ EXPORT int inflateInit2_(z_streamp s, int wb, const char *ver, int size) {
             return Z_OK;
         }
     }
-    int ret = R.init2(s, wb, ver, size);
+    int ret = zng_real_inflateInit2_(s, wb, ver, size);
     if (ret == Z_OK && wb == -MAX_WBITS && zs_engaged()) {
         zs_ctx *c = ctx_alloc(ver);
         if (c) {
@@ -2324,7 +1873,7 @@ EXPORT int inflateInit_(z_streamp s, const char *ver, int size) {
             ctx_recycle(old);
         }
     }
-    return R.init(s, ver, size);
+    return zng_real_inflateInit_(s, ver, size);
 }
 
 EXPORT int inflateEnd(z_streamp s) {
@@ -2338,7 +1887,7 @@ EXPORT int inflateEnd(z_streamp s) {
             return Z_OK;
         }
     }
-    return R.end(s);
+    return zng_real_inflateEnd(s);
 }
 
 static void reset_ctx(z_streamp s, int keep_engaged) {
@@ -2363,13 +1912,12 @@ EXPORT int inflateReset(z_streamp s) {
         s->data_type = 0;
         return Z_OK;
     }
-    int ret = R.reset(s);
+    int ret = zng_real_inflateReset(s);
     if (s) reset_ctx(s, ret == Z_OK);
     return ret;
 }
 
 EXPORT int inflateResetKeep(z_streamp s) {
-    if (!R.resetkeep) return Z_STREAM_ERROR;
     zs_ctx *c = s ? ctx_get(s) : NULL;
     if (c && !c->real_inited) {
         ctx_finish(c);
@@ -2380,7 +1928,7 @@ EXPORT int inflateResetKeep(z_streamp s) {
         s->data_type = 0;
         return Z_OK;
     }
-    int ret = R.resetkeep(s);
+    int ret = zng_real_inflateResetKeep(s);
     if (s) reset_ctx(s, ret == Z_OK);
     return ret;
 }
@@ -2399,7 +1947,7 @@ EXPORT int inflateReset2(z_streamp s, int wb) {
         }
         if (ensure_real_init(c, s) != Z_OK) return Z_MEM_ERROR;
     }
-    int ret = R.reset2(s, wb);
+    int ret = zng_real_inflateReset2(s, wb);
     if (s) reset_ctx(s, ret == Z_OK && wb == -MAX_WBITS);
     return ret;
 }
@@ -2413,58 +1961,55 @@ EXPORT int inflateCopy(z_streamp dest, z_streamp source) {
         }
     }
     if (source && ctx_detach(source)) return Z_STREAM_ERROR;
-    return R.copy(dest, source);
+    return zng_real_inflateCopy(dest, source);
 }
 
 EXPORT int inflateSetDictionary(z_streamp s, const Bytef *d, uInt n) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.setdict(s, d, n);
+    return zng_real_inflateSetDictionary(s, d, n);
 }
 
 EXPORT int inflateGetDictionary(z_streamp s, Bytef *d, uInt *n) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.getdict(s, d, n);
+    return zng_real_inflateGetDictionary(s, d, n);
 }
 
 EXPORT int inflateSync(z_streamp s) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.sync(s);
+    return zng_real_inflateSync(s);
 }
 
 EXPORT int inflateSyncPoint(z_streamp s) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.syncpoint(s);
+    return zng_real_inflateSyncPoint(s);
 }
 
 EXPORT int inflatePrime(z_streamp s, int bits, int value) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.prime(s, bits, value);
+    return zng_real_inflatePrime(s, bits, value);
 }
 
 EXPORT long inflateMark(z_streamp s) {
     if (s && ctx_detach(s)) return -(1L << 16);
-    return R.mark(s);
+    return zng_real_inflateMark(s);
 }
 
 EXPORT int inflateGetHeader(z_streamp s, gz_headerp h) {
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.header(s, h);
+    return zng_real_inflateGetHeader(s, h);
 }
 
 EXPORT int inflateUndermine(z_streamp s, int subvert) {
-    if (!R.undermine) return Z_STREAM_ERROR;
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.undermine(s, subvert);
+    return zng_real_inflateUndermine(s, subvert);
 }
 
 EXPORT int inflateValidate(z_streamp s, int check) {
-    if (!R.validate) return Z_STREAM_ERROR;
     if (s && ctx_detach(s)) return Z_STREAM_ERROR;
-    return R.validate(s, check);
+    return zng_real_inflateValidate(s, check);
 }
 
 EXPORT unsigned long inflateCodesUsed(z_streamp s) {
-    if (!R.codes) return 0;
     if (s && ctx_detach(s)) return (unsigned long)-1;
-    return R.codes(s);
+    return zng_real_inflateCodesUsed(s);
 }

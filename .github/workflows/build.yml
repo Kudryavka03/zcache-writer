@@ -15,7 +15,6 @@ on:
         type: choice
         options:
           - all
-          - prebuilt
           - oryon
           - oryon-sve
           - mtk-9400
@@ -91,12 +90,12 @@ jobs:
 
           build_one() {
             local mode="$1"
-            local zip="release/zlib_ng_zcache_ksu_${mode}_v1.8.zip"
+            local zip="release/zlib_ng_zcache_merged_${mode}_ksu_v2.0.zip"
             OUT_DIR="out/build_${mode}" OUT_ZIP="$zip" ZLIB_MODE="$mode" \
               ZNG_ARCH_FLAGS="$CUSTOM_FLAGS" ANDROID_API="$API" ./build.sh
             python3 scripts/verify_release.py "$zip"
-            if [ -f "out/build_${mode}/zlib-ng-${mode}/libz.so" ]; then
-              cp -f "out/build_${mode}/zlib-ng-${mode}/libz.so" "release/libz_${mode}.so"
+            if [ -f "out/build_${mode}/libz_zcache.so" ]; then
+              cp -f "out/build_${mode}/libz_zcache.so" "release/libz_zcache_${mode}.so"
             fi
           }
 
@@ -107,7 +106,6 @@ jobs:
             build_one mtk-9400
             build_one mtk-9300
             build_one mtk-armv9
-            build_one prebuilt
           else
             build_one "$PROFILE"
           fi

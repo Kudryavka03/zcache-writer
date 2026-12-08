@@ -8,6 +8,11 @@
 #include "gzguts.h"
 #include "gzread_mangle.h"
 
+#ifdef ZNG_ENABLE_ZCACHE
+#define ZCACHE_RENAME_ZNG_INFLATE
+#include "zcache_real_api.h"
+#endif
+
 /* Local functions */
 static int gz_read_init(gz_state *state);
 static int gz_load(gz_state *, unsigned char *, unsigned, unsigned *);

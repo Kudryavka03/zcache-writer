@@ -1,6 +1,6 @@
 id=zlib_ng_zcache
-name=zlib-ng Oryon + zcache (per-process inflate cache, whitelist)
-version=v1.8
-versionCode=10800
+name=zlib-ng Oryon + zcache (merged single-lib, sync)
+version=v2.0-merged
+versionCode=20000
 author=Antigravity
-description=[未启动] zlib-ng + zcache 解压缓存模块（安装并重启后自动更新运行状态）
+description=[未启动] zlib-ng Oryon + zcache 单库融合版（无后台线程）

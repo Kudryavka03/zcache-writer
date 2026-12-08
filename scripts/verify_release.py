@@ -1,4 +1,4 @@
-# Verify a built zlib_ng_zcache KernelSU release zip.
+# Verify a built merged zlib_ng_zcache KernelSU release zip.
 import os
 import struct
 import sys
@@ -15,8 +15,7 @@ EXPECTED_ENTRIES = {
     "zcache.conf",
     "skip_mount",
     "zcheck",
-    "libz_shim.so",
-    "libz_plain.so",
+    "libz_zcache.so",
     "libz_vendor.so",
 }
 
@@ -62,52 +61,70 @@ def parse_elf64_aarch64(data, name, expect_type):
                 needed.append(s)
             else:
                 soname = s
-    return soname, needed
+
+    imports, exports = set(), set()
+    dynsym = [s for s in secs if s[1] == 11]
+    if dynsym:
+        ds = dynsym[0]
+        dstr = secs[ds[6]]
+        entsz = ds[9] or 24
+        for off in range(ds[4], ds[4] + ds[5], entsz):
+            st_name, _info, _other, st_shndx, _val, _sz = struct.unpack_from("<IBBHQQ", data, off)
+            if st_name == 0:
+                continue
+            p = dstr[4] + st_name
+            end = data.index(b"\0", p)
+            sym = data[p:end].decode("utf-8")
+            if st_shndx == 0:
+                imports.add(sym)
+            else:
+                exports.add(sym)
+
+    return soname, needed, imports, exports
 
 
 def verify_zip(path):
     assert os.path.isfile(path), f"Missing zip: {path}"
     with zipfile.ZipFile(path, "r") as z:
         names = set(z.namelist())
-        assert names == EXPECTED_ENTRIES, f"Unexpected entries: extra={names - EXPECTED_ENTRIES}, missing={EXPECTED_ENTRIES - names}"
+        assert names == EXPECTED_ENTRIES, (
+            f"Unexpected entries: extra={names - EXPECTED_ENTRIES}, missing={EXPECTED_ENTRIES - names}"
+        )
 
         for n in TEXT_FILES:
             b = z.read(n)
             assert b"\r\n" not in b, f"CRLF found in {n}"
 
         zcheck = z.read("zcheck")
-        _, zcheck_needed = parse_elf64_aarch64(zcheck, "zcheck", expect_type=3)
+        _, zcheck_needed, _, _ = parse_elf64_aarch64(zcheck, "zcheck", expect_type=3)
         assert "libz.so" not in zcheck_needed, f"zcheck must not link libz.so: {zcheck_needed}"
 
-        plain = z.read("libz_plain.so")
-        soname_p, _ = parse_elf64_aarch64(plain, "libz_plain.so", expect_type=3)
-        assert soname_p == "libz.so", f"libz_plain.so SONAME={soname_p}"
-
         vendor = z.read("libz_vendor.so")
-        soname_v, _ = parse_elf64_aarch64(vendor, "libz_vendor.so", expect_type=3)
+        soname_v, _, _, _ = parse_elf64_aarch64(vendor, "libz_vendor.so", expect_type=3)
         assert soname_v == "libz.so", f"libz_vendor.so SONAME={soname_v}"
 
-        shim = z.read("libz_shim.so")
-        assert len(shim) > 32
-        magic, core_off, core_sz = struct.unpack("<16sQQ", shim[-32:])
-        assert magic == b"ZSHIM-CORE-V1\0\0\0", f"Bad shim trailer magic: {magic!r}"
-        assert core_off % 16384 == 0, f"Core offset not 16 KiB aligned: {core_off}"
-        assert core_off + core_sz + 32 == len(shim), "Core bounds mismatch"
+        zcache = z.read("libz_zcache.so")
+        elf_count = zcache.count(b"\x7fELF")
+        assert elf_count == 1, f"libz_zcache.so must be a single ELF (found {elf_count})"
+        for forbidden in (b"ZSHIM-CORE-V1", b"libzcor", b"zcache-writer"):
+            assert forbidden not in zcache, f"forbidden marker {forbidden!r} found in libz_zcache.so"
 
-        soname_s, _ = parse_elf64_aarch64(shim[:core_off], "libz_shim(outer)", expect_type=3)
-        assert soname_s == "libz.so", f"libz_shim.so SONAME={soname_s}"
-
-        core = shim[core_off:core_off + core_sz]
-        soname_c, _ = parse_elf64_aarch64(core, "libz_shim(embedded core)", expect_type=3)
-        assert soname_c == "libzcor", f"embedded core SONAME={soname_c}"
+        soname_z, _, imports_z, exports_z = parse_elf64_aarch64(zcache, "libz_zcache.so", expect_type=3)
+        assert soname_z == "libz.so", f"libz_zcache.so SONAME={soname_z}"
+        for req in ("inflate", "inflateInit2_", "deflate", "crc32", "zlibVersion"):
+            assert req in exports_z, f"libz_zcache.so missing export {req}"
+        leaked = [s for s in exports_z if s.startswith(("zng_real_", "zcache_test_"))]
+        assert not leaked, f"libz_zcache.so leaked internal/test exports: {leaked}"
+        bad_imp = imports_z & {"pthread_create", "android_dlopen_ext", "dlopen", "dlsym"}
+        assert not bad_imp, f"libz_zcache.so has forbidden imports: {bad_imp}"
 
         conf = z.read("zcache.conf")
-        trailer = f"ZSHIMCONF:{len(shim):010d}:{len(conf):010d}\n".encode("ascii")
+        trailer = f"ZSHIMCONF:{len(zcache):010d}:{len(conf):010d}\n".encode("ascii")
         assert len(trailer) == 32
-        assembled = shim + conf + trailer
+        assembled = zcache + conf + trailer
         coff = int(assembled[-32:].decode("ascii")[10:20])
         clen = int(assembled[-32:].decode("ascii")[21:31])
-        assert coff == len(shim) and clen == len(conf) and coff + clen + 32 == len(assembled)
+        assert coff == len(zcache) and clen == len(conf) and coff + clen + 32 == len(assembled)
 
     print(f"verify_release PASS: {path}")
 

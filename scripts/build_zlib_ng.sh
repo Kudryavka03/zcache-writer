@@ -7,8 +7,13 @@ SRC="$ROOT/zlib-ng"
 PROFILE="${ZNG_PROFILE:-generic}"
 ARCH_FLAGS="${ZNG_ARCH_FLAGS:-}"
 PROFDATA="${ZNG_PROFDATA_PATH:-}"
+ENABLE_ZCACHE="${ENABLE_ZCACHE:-0}"
 OUT_DIR="${OUT_DIR:-$ROOT/out/zlib-ng}"
-BUILD_DIR="${BUILD_DIR:-$ROOT/out/build-zlib-ng-$PROFILE}"
+BUILD_SUFFIX=""
+if [ "$ENABLE_ZCACHE" = "1" ]; then
+  BUILD_SUFFIX="-zcache"
+fi
+BUILD_DIR="${BUILD_DIR:-$ROOT/out/build-zlib-ng-$PROFILE$BUILD_SUFFIX}"
 
 find_ndk() {
   for v in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_NDK_LATEST_HOME:-}"; do
@@ -144,6 +149,10 @@ esac
 
 if [ -n "$PROFDATA" ]; then
   CMAKE_ARGS+=(-DZNG_PGO_MODE=USE "-DZNG_PROFDATA_PATH=$PROFDATA")
+fi
+
+if [ "$ENABLE_ZCACHE" = "1" ]; then
+  CMAKE_ARGS+=(-DZNG_ENABLE_ZCACHE=ON "-DZNG_ZCACHE_ROOT=$ROOT")
 fi
 
 rm -rf "$BUILD_DIR"

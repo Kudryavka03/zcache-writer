@@ -1,16 +1,15 @@
-# Package the KernelSU module zip.
+# Package the merged KernelSU module zip.
 import argparse
 import hashlib
 import os
 import zipfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ap = argparse.ArgumentParser(description="Package KernelSU zcache module zip")
-ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_ksu_v1.8.zip"))
-ap.add_argument("--shim", default=os.path.join(root, "out", "libz.so"))
+ap = argparse.ArgumentParser(description="Package KernelSU merged zlib-ng + zcache module zip")
+ap.add_argument("out_zip", nargs="?", default=os.path.join(root, "out", "zlib_ng_zcache_merged_oryon_ksu_v2.0.zip"))
+ap.add_argument("--zcache", default=os.path.join(root, "out", "libz_zcache.so"))
 ap.add_argument("--zcheck", default=os.path.join(root, "out", "zcheck"))
-ap.add_argument("--plain", default=os.path.join(root, "prebuilt", "libz_plain.so"))
-ap.add_argument("--vendor", default=os.path.join(root, "prebuilt", "libz_vendor.so"))
+ap.add_argument("--vendor", default=os.path.join(root, "out", "libz_vendor.so"))
 args = ap.parse_args()
 
 out = args.out_zip
@@ -28,8 +27,7 @@ text = [
 ]
 binf = {
     "zcheck": args.zcheck,
-    "libz_shim.so": args.shim,
-    "libz_plain.so": args.plain,
+    "libz_zcache.so": args.zcache,
     "libz_vendor.so": args.vendor,
 }
 

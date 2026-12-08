@@ -1,17 +1,14 @@
 param(
-    [string]$CoreLib = "",
-    [string]$VendorLib = "",
-    [string]$IncludeDir = ""
+    [string]$Profile = "oryon",
+    [string]$ProfdataPath = "",
+    [int]$AndroidApi = 0,
+    [string]$OutZip = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $out = "$root\out"
 New-Item -ItemType Directory -Force $out | Out-Null
-
-if (-not $CoreLib) { $CoreLib = "$root\prebuilt\libz_plain.so" }
-if (-not $VendorLib) { $VendorLib = "$root\prebuilt\libz_vendor.so" }
-if (-not $IncludeDir) { $IncludeDir = "$root\include" }
 
 function Find-NdkBin {
     $candidates = @()
@@ -32,34 +29,47 @@ function Find-NdkBin {
 
 $ndk = Find-NdkBin
 $cc = "$ndk\aarch64-linux-android28-clang.cmd"
-$env:LLVM_READELF = "$ndk\llvm-readelf.exe"
 
-# 1. core = zlib-ng binary with SONAME patched to avoid a duplicate "libz.so"
-Copy-Item $CoreLib "$out\libzcore.so" -Force
-python "$root\scripts\patch_soname.py" "$out\libzcore.so" "libzcor"
-if ($LASTEXITCODE) { throw "patch soname failed" }
-Copy-Item $VendorLib "$out\libz_vendor.so" -Force
+if (-not $ProfdataPath -and $Profile -eq "oryon") {
+    $defaultProf = "C:\Users\Kanata\.gemini\antigravity\brain\b43bbb0f-da0d-4100-9dd3-430cc74f59a8\scratch\zlib-ng-oryon\cspgo.profdata"
+    if (Test-Path $defaultProf) { $ProfdataPath = $defaultProf }
+}
 
-# 2. trampolines / map
-python "$root\scripts\gen_tramp.py" "$out\libzcore.so" "$root"
-if ($LASTEXITCODE) { throw "gen_tramp failed" }
+function Invoke-ZngBuild {
+    param([string]$OutDir, [switch]$EnableZcache, [string]$Pgo)
+    $params = @{
+        Profile = $Profile
+        OutDir  = $OutDir
+    }
+    if ($AndroidApi -gt 0) { $params.AndroidApi = $AndroidApi }
+    if ($EnableZcache) { $params.EnableZcache = $true }
+    if ($Pgo) { $params.ProfdataPath = $Pgo }
+    try {
+        & "$root\scripts\build_zlib_ng.ps1" @params
+    } catch {
+        if ($Pgo) {
+            Write-Warning "Build with ProfdataPath failed ($_); retrying without PGO profdata."
+            $params.Remove("ProfdataPath")
+            & "$root\scripts\build_zlib_ng.ps1" @params
+        } else {
+            throw
+        }
+    }
+}
 
-# 3. shim (universal ARMv8-A + Android API 28 + 16 KiB page support)
-$inc = @("-I$IncludeDir", "-I$root\third_party", "-I$root")
-$args1 = @("-O3", "-march=armv8-a", "-fPIC", "-shared", "-fvisibility=hidden", "-fno-semantic-interposition",
-    "-DXXH_NAMESPACE=ZS_", "-DNDEBUG", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-sign-compare") + $inc + @(
-    "$root\zshim.c", "$root\third_party\xxhash.c", "$root\tramp.S",
-    "-Wl,--version-script=$root\libz.map", "-Wl,-soname,libz.so", "-Wl,-z,max-page-size=16384", "-Wl,-z,now",
-    "-Wl,--no-undefined", "-Wl,--gc-sections", "-Wl,--build-id=sha1", "-ldl", "-o", "$out\libz.so")
-& $cc @args1
-if ($LASTEXITCODE) { throw "shim build failed" }
-Copy-Item "$out\libz.so" "$out\libz.unstripped.so" -Force
-& "$ndk\llvm-strip.exe" --strip-unneeded "$out\libz.so"
-if ($LASTEXITCODE) { throw "strip shim failed" }
-python "$root\scripts\embed.py" "$out\libz.so" "$out\libzcore.so" "$out\libz.so"
-if ($LASTEXITCODE) { throw "embed failed" }
+# 1. merged zlib-ng + zcache (single libz.so, no background writer thread)
+$zcacheOut = "$out\zlib-ng-$Profile-zcache"
+Invoke-ZngBuild -OutDir $zcacheOut -EnableZcache -Pgo $ProfdataPath
+Copy-Item "$zcacheOut\libz.so" "$out\libz_zcache.so" -Force
+Copy-Item "$zcacheOut\libz.unstripped.so" "$out\libz_zcache.unstripped.so" -Force
 
-# 4. zcheck (on-device probe / stock extractor / core embedder)
+# 2. plain zlib-ng for /vendor/lib64/libz.so
+$vendorOut = "$out\zlib-ng-$Profile"
+Invoke-ZngBuild -OutDir $vendorOut -Pgo $ProfdataPath
+Copy-Item "$vendorOut\libz.so" "$out\libz_vendor.so" -Force
+
+# 3. zcheck (on-device compatibility probe)
+$inc = @("-I$zcacheOut\include", "-I$root\third_party", "-I$root")
 $argsCheck = @("-O2", "-march=armv8-a", "-fPIE", "-pie", "-DNDEBUG", "-Wall", "-Wextra", "-Wno-unused-parameter") + $inc + @(
     "$root\zcheck.c", "-Wl,-z,max-page-size=16384", "-Wl,--gc-sections", "-ldl", "-o", "$out\zcheck")
 & $cc @argsCheck
@@ -67,10 +77,17 @@ if ($LASTEXITCODE) { throw "zcheck build failed" }
 & "$ndk\llvm-strip.exe" --strip-unneeded "$out\zcheck"
 if ($LASTEXITCODE) { throw "strip zcheck failed" }
 
-# 5. test
-$args2 = @("-O2", "-march=armv8-a", "-fPIE", "-pie", "-DXXH_NAMESPACE=ZT_") + $inc + @(
+# 4. test binary
+$argsTest = @("-O2", "-march=armv8-a", "-fPIE", "-pie", "-DXXH_NAMESPACE=ZT_") + $inc + @(
     "$root\zcache_test.c", "$root\third_party\xxhash.c", "-Wl,-z,max-page-size=16384", "-ldl", "-o", "$out\zcache_test")
-& $cc @args2
+& $cc @argsTest
 if ($LASTEXITCODE) { throw "test build failed" }
+
+# 5. package + verify
+if (-not $OutZip) { $OutZip = "$out\zlib_ng_zcache_merged_${Profile}_ksu_v2.0.zip" }
+python "$root\scripts\package.py" $OutZip --zcache "$out\libz_zcache.so" --zcheck "$out\zcheck" --vendor "$out\libz_vendor.so"
+if ($LASTEXITCODE) { throw "package failed" }
+python "$root\scripts\verify_release.py" $OutZip
+if ($LASTEXITCODE) { throw "verify_release failed" }
 
 Get-ChildItem $out -File | Select-Object Name, Length | Format-Table -AutoSize

@@ -1759,8 +1759,32 @@ include(CPack)
 set_target_properties(zlib-ng PROPERTIES NO_SONAME OFF SOVERSION "" VERSION "")
 option(ZNG_LTO "Enable Full-LTO for zlib-ng" ON)
 option(ZNG_NO_PLT "Compile zlib-ng with -fno-plt" ON)
+option(ZNG_ENABLE_ZCACHE "Compile zcache directly into libz.so" OFF)
+option(ZNG_ZCACHE_TEST_EXPORTS "Export zcache_test_* symbols" OFF)
+set(ZNG_ZCACHE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Path to zcache sources")
 set(ZNG_EXTRA_CFLAGS "" CACHE STRING "Extra compile flags for zlib-ng")
 set(ZNG_EXTRA_LDFLAGS "" CACHE STRING "Extra link flags for zlib-ng")
+
+if(ZNG_ENABLE_ZCACHE)
+    target_sources(zlib-ng PRIVATE
+        "${ZNG_ZCACHE_ROOT}/zshim.c"
+        "${ZNG_ZCACHE_ROOT}/third_party/xxhash.c"
+    )
+    target_compile_definitions(zlib-ng PRIVATE ZNG_ENABLE_ZCACHE=1 XXH_NAMESPACE=ZS_)
+    if(ZNG_ZCACHE_TEST_EXPORTS)
+        target_compile_definitions(zlib-ng PRIVATE ZCACHE_TEST_EXPORTS=1)
+    endif()
+    target_include_directories(zlib-ng PRIVATE
+        "${ZNG_ZCACHE_ROOT}"
+        "${ZNG_ZCACHE_ROOT}/third_party"
+    )
+    set_source_files_properties(
+        "${ZNG_ZCACHE_ROOT}/zshim.c"
+        "${ZNG_ZCACHE_ROOT}/third_party/xxhash.c"
+        PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-sign-compare"
+    )
+    target_link_libraries(zlib-ng PRIVATE dl)
+endif()
 
 target_compile_options(zlib-ng PRIVATE
     -O3 -g0

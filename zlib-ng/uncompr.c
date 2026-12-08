@@ -6,6 +6,11 @@
 #include "zbuild.h"
 #include "zutil.h"
 
+#ifdef ZNG_ENABLE_ZCACHE
+#define ZCACHE_RENAME_ZNG_INFLATE
+#include "zcache_real_api.h"
+#endif
+
 /* ===========================================================================
      Decompresses the source buffer into the destination buffer.  *sourceLen is
    the byte length of the source buffer. Upon entry, *destLen is the total size
