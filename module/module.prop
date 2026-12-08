@@ -1,6 +1,6 @@
 id=zlib_ng_zcache
 name=zlib-ng Oryon + zcache (per-process inflate cache, whitelist)
-version=v1.3
-versionCode=10300
+version=v1.4
+versionCode=10400
 author=Antigravity
-description=Replaces zlib_ng_oryon. System libz = zcache shim over zlib-ng v2.5 CS-PGO core (auto-probes prebuilt compatibility at install and falls back to stock libz.so if incompatible). Whitelisted processes (zcache.conf) cache inflated APK entries in an anonymous temp file. Vendor libz = plain zlib-ng v2.5 (when compatible). Failsafe: 2 failed boots -> safe fallback.
+description=[未启动] zlib-ng + zcache 解压缓存模块（安装并重启后自动更新运行状态）

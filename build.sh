@@ -88,6 +88,6 @@ python3 "$ROOT/scripts/embed.py" "$OUT/libz.so" "$OUT/libzcore.so" "$OUT/libz.so
   "$ROOT/zcache_test.c" "$ROOT/third_party/xxhash.c" -Wl,-z,max-page-size=16384 -ldl -o "$OUT/zcache_test"
 
 # 6. package zip
-OUT_ZIP="${OUT_ZIP:-$OUT/zlib_ng_zcache_ksu_${ZLIB_MODE}_v1.3.zip}"
+OUT_ZIP="${OUT_ZIP:-$OUT/zlib_ng_zcache_ksu_${ZLIB_MODE}_v1.4.zip}"
 python3 "$ROOT/scripts/package.py" "$OUT_ZIP" --shim "$OUT/libz.so" --zcheck "$OUT/zcheck" --plain "$OUT/libz_plain.so" --vendor "$OUT/libz_vendor.so"
 ls -lh "$OUT_ZIP" "$OUT/libz.so" "$OUT/zcheck"

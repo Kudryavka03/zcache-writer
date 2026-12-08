@@ -1,6 +1,8 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 echo "=== zlib_ng_zcache status ==="
+grep '^description=' "$MODDIR/module.prop" 2>/dev/null
+echo
 cat "$MODDIR/boot.log" 2>/dev/null
 echo
 if [ -f "$MODDIR/core.state" ]; then

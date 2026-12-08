@@ -86,7 +86,7 @@ jobs:
 
           build_one() {
             local mode="$1"
-            local zip="release/zlib_ng_zcache_ksu_${mode}_v1.3.zip"
+            local zip="release/zlib_ng_zcache_ksu_${mode}_v1.4.zip"
             local mode_api="$API"
             if [ "$mode" = "generic" ] && [ -z "${{ github.event.inputs.android_api }}" ]; then
               mode_api="28"

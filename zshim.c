@@ -806,7 +806,7 @@ static int zs_decide(char *pkg, size_t pkgcap) {
     if (got < 0 && read_small(conf, buf, sizeof buf) < 0) return 0;
 
     int match = 0;
-    g_cfg.log = 1;
+    g_cfg.log = 0;
     g_cfg.max_bytes = 768ull << 20;
     g_cfg.min_out = 1024;
     g_cfg.dir[0] = 0;
